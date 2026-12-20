@@ -1,6 +1,6 @@
-# 算子插件协议 v1
+# 算子插件协议 v2
 
-CustomCPU 使用项目内约定的 C ABI 加载算子。每个动态库导出一个 `custom_op_init_v1` 函数，返回一个静态只读的 `custom_op_v1` 描述符。接口定义见 [operator_api.h](../operator_api.h)。
+每个算子动态库必须导出 `custom_op_init_v2`，返回静态只读的 `custom_op_v2` 描述符。接口定义见 [operator_api.h](../operator_api.h)。
 
 ## 接口约定
 
@@ -9,8 +9,11 @@ CustomCPU 使用项目内约定的 C ABI 加载算子。每个动态库导出一
 | `ggml_api_version` | 填写 `GGML_BACKEND_API_VERSION` |
 | `tensor_size` | 填写 `sizeof(ggml_tensor)` |
 | `op` | 指定一个已有的 GGML 算子枚举，如 `GGML_OP_SQR` |
+| `n_tasks` | 单任务填 `1`，并行任务填正整数上限或 `GGML_N_TASKS_MAX` |
 | `supports` | 根据类型、形状、步长和算子参数判断能否处理该节点。此时数据可能尚未分配 |
-| `compute` | 计算整个节点，写入 `dst` 并返回状态。接口不提供原生 CPU 线程池的任务分片 |
+| `compute(dst, ith, nth)` | 计算第 `ith` 个分片并返回状态。`nth` 是实际分片数，`0 <= ith < nth` |
+
+[调度器](schedulers.md)负责并发执行和等待所有分片完成。算子根据 `ith` 和 `nth` 划分工作，各分片应写入互不重叠的区域。只需执行一次的日志可放在 `ith == 0` 分支中。
 
 `supports` 返回 `false` 时，GGML 可选择其他后端。返回 `true` 表示该节点可以交给插件，最终由 GGML 调度。若 `compute` 失败，后端直接返回错误，不会自动重算。
 
@@ -30,19 +33,22 @@ static bool supports_sqr(const ggml_tensor * dst) {
            ggml_is_contiguous(x) && ggml_is_contiguous(dst);
 }
 
-static ggml_status compute_sqr(ggml_tensor * dst) {
+static ggml_status compute_sqr(ggml_tensor * dst, int ith, int nth) {
     const auto * x = static_cast<const float *>(dst->src[0]->data);
     auto * y = static_cast<float *>(dst->data);
     const int64_t n = ggml_nelements(dst);
-    for (int64_t i = 0; i < n; ++i) {
+    const int64_t chunk = n / nth;
+    const int64_t begin = ith * chunk;
+    const int64_t end = (ith + 1 == nth) ? n : begin + chunk;
+    for (int64_t i = begin; i < end; ++i) {
         y[i] = x[i] * x[i];
     }
     return GGML_STATUS_SUCCESS;
 }
 
-extern "C" const custom_op_v1 * custom_op_init_v1() {
-    static const custom_op_v1 op = {
-        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_SQR,
+extern "C" const custom_op_v2 * custom_op_init_v2() {
+    static const custom_op_v2 op = {
+        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_SQR, GGML_N_TASKS_MAX,
         supports_sqr, compute_sqr,
     };
     return &op;

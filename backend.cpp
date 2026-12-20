@@ -1,12 +1,57 @@
-#include "operator_api.h"
+#include "loader.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <new>
-
-bool has_operators();
-const custom_op_v1 * find_operator(const ggml_tensor * node);
 
 namespace {
 constexpr char name[] = "CustomCPU";
+
+struct backend_context {
+    int threads = GGML_DEFAULT_N_THREADS;
+    const custom_scheduler_v1 * scheduler = nullptr;
+    void * state = nullptr;
+
+    ~backend_context() { reset(); }
+
+    void reset() {
+        if (state) {
+            scheduler->destroy(state);
+            state = nullptr;
+        }
+    }
+
+    bool start() {
+        scheduler = find_scheduler();
+        if (scheduler) {
+            state = scheduler->init(threads);
+            if (!state) {
+                std::fprintf(stderr, "CustomCPU: scheduler init failed, using GGML CPU\n");
+            }
+        }
+        if (!state) {
+            scheduler = &native_scheduler;
+            state = scheduler->init(threads);
+        }
+        if (!state) {
+            std::fprintf(stderr, "CustomCPU: cannot initialize GGML CPU scheduler\n");
+            return false;
+        }
+        std::fprintf(stderr, "CustomCPU: scheduler=%s threads=%d\n",
+                     scheduler == &native_scheduler ? "ggml-cpu" : "plugin", threads);
+        return true;
+    }
+};
+
+void set_n_threads(ggml_backend_t backend, int n) {
+    auto & ctx = *static_cast<backend_context *>(backend->context);
+    n = std::clamp(n, 1, GGML_MAX_N_THREADS);
+    if (ctx.threads != n) {
+        ctx.reset();
+        ctx.threads = n;
+    }
+}
 
 bool is_metadata(ggml_op op) {
     return op == GGML_OP_NONE || op == GGML_OP_VIEW || op == GGML_OP_RESHAPE ||
@@ -17,17 +62,19 @@ bool supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     return is_metadata(op->op) || find_operator(op) != nullptr;
 }
 
-ggml_status compute(ggml_backend_t, ggml_cgraph * graph) {
+ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
+    auto & ctx = *static_cast<backend_context *>(backend->context);
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
         auto * node = ggml_graph_node(graph, i);
         if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || is_metadata(node->op)) {
             continue;
         }
         const auto * op = find_operator(node);
-        if (!op) {
+        if (!op || (!ctx.state && !ctx.start())) {
             return GGML_STATUS_FAILED;
         }
-        const auto status = op->compute(node);
+        const int tasks = op->n_tasks == GGML_N_TASKS_MAX ? ctx.threads : std::min(ctx.threads, op->n_tasks);
+        const auto status = ctx.scheduler->dispatch(ctx.state, op->compute, node, tasks);
         if (status != GGML_STATUS_SUCCESS) {
             return status;
         }
@@ -40,9 +87,20 @@ ggml_backend_t init_backend(ggml_backend_dev_t dev, const char *) {
                               0xad, 0x94, 0x96, 0x51, 0x14, 0xeb, 0x98, 0xce };
     ggml_backend_i iface{};
     iface.get_name = [](ggml_backend_t) { return name; };
-    iface.free = [](ggml_backend_t b) { delete b; };
+    iface.free = [](ggml_backend_t b) {
+        delete static_cast<backend_context *>(b->context);
+        delete b;
+    };
     iface.graph_compute = compute;
-    return new (std::nothrow) ggml_backend{ &guid, iface, dev, nullptr };
+    auto * ctx = new (std::nothrow) backend_context;
+    if (!ctx) {
+        return nullptr;
+    }
+    auto * backend = new (std::nothrow) ggml_backend{ &guid, iface, dev, ctx };
+    if (!backend) {
+        delete ctx;
+    }
+    return backend;
 }
 
 ggml_backend_device_i device_interface() {
@@ -78,7 +136,10 @@ ggml_backend_reg_t registration() {
                 static ggml_backend_device device{ device_interface(), r, nullptr };
                 return index == 0 ? &device : nullptr;
             },
-            nullptr,
+            [](ggml_backend_reg_t, const char * proc) -> void * {
+                return std::strcmp(proc, "ggml_backend_set_n_threads") == 0
+                    ? reinterpret_cast<void *>(set_n_threads) : nullptr;
+            },
         },
         nullptr,
     };

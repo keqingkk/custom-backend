@@ -2,7 +2,7 @@
 
 CustomCPU 是一个面向 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的 GGML 后端，支持通过动态库替换指定的 CPU 算子，无需修改 llama.cpp 源码。
 
-每个插件实现一个 GGML 算子。未覆盖的算子仍可由原生 CPU 后端执行。
+每个算子插件实现一个 GGML 算子。CustomCPU 默认使用 GGML CPU 调度，也可加载[自定义调度器](docs/schedulers.md)。未覆盖的算子仍可由原生 CPU 后端执行。
 
 ## 快速开始
 
@@ -33,7 +33,7 @@ export GGML_BACKEND_PATH="$PWD/build/bin/ggml-custom.so"
 
 ## 新增算子
 
-1. 参考 [ArgMax](operators/argmax.cpp)，在 `operators/` 下实现新算子并导出 `custom_op_init_v1`。
+1. 参考 [ArgMax](operators/argmax.cpp) 或 [RMSNorm](operators/rms_norm.cpp)，在 `operators/` 下实现新算子并导出 `custom_op_init_v2`。
 2. 在 [CMakeLists.txt](CMakeLists.txt) 中添加 `add_custom_operator(名称)`，名称与源文件名一致，省略 `.cpp`。
 3. 运行 `cmake --build build --target 名称`，重启 llama.cpp 即可加载。
 

@@ -1,0 +1,88 @@
+#include "operator_api.h"
+#include "ggml-cpu/vec.h"
+
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <type_traits>
+
+static float epsilon(const ggml_tensor * dst) {
+    float eps;
+    std::memcpy(&eps, dst->op_params, sizeof(eps));
+    return eps;
+}
+
+static bool supports_rms_norm(const ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    if (!src || src->type != dst->type ||
+        (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_BF16)) {
+        return false;
+    }
+    const size_t element_size = ggml_type_size(src->type);
+    return ggml_are_same_shape(src, dst) && !ggml_is_empty(src) && src->ne[0] <= INT_MAX &&
+           src->nb[0] == element_size && dst->nb[0] == element_size && epsilon(dst) >= 0.0f;
+}
+
+static float to_f32(float value)       { return value; }
+static float to_f32(ggml_bf16_t value) { return GGML_BF16_TO_FP32(value); }
+
+template <typename T>
+static void normalize_row(const T * x, T * y, int n, float eps) {
+    ggml_float sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const float v = to_f32(x[i]);
+        sum += static_cast<ggml_float>(v * v);
+    }
+    const float mean = static_cast<float>(sum / n);
+    const float scale = 1.0f / std::sqrt(mean + eps);
+
+    if constexpr (std::is_same_v<T, float>) {
+        if (x != y) {
+            std::memcpy(y, x, n * sizeof(float));
+        }
+        ggml_vec_scale_f32(n, y, scale);
+    } else {
+        for (int i = 0; i < n; ++i) {
+            y[i] = GGML_FP32_TO_BF16(to_f32(x[i]) * scale);
+        }
+    }
+}
+
+template <typename T>
+static void rms_norm_rows(ggml_tensor * dst, float eps, int ith, int nth) {
+    const auto * src = dst->src[0];
+    const int n = static_cast<int>(src->ne[0]);
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            // Match the GGML CPU kernel's cyclic partition along dimension 1.
+            for (int64_t i1 = ith; i1 < src->ne[1]; i1 += nth) {
+                const auto * x = static_cast<const char *>(src->data) +
+                    i1 * src->nb[1] + i2 * src->nb[2] + i3 * src->nb[3];
+                auto * y = static_cast<char *>(dst->data) +
+                    i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+                normalize_row(reinterpret_cast<const T *>(x), reinterpret_cast<T *>(y), n, eps);
+            }
+        }
+    }
+}
+
+static ggml_status compute_rms_norm(ggml_tensor * dst, int ith, int nth) {
+    if (ith == 0) {
+        std::puts("man what can I say");
+        std::fflush(stdout);
+    }
+
+    const float eps = epsilon(dst);
+    const auto run = dst->type == GGML_TYPE_F32 ? rms_norm_rows<float> : rms_norm_rows<ggml_bf16_t>;
+    run(dst, eps, ith, nth);
+    return GGML_STATUS_SUCCESS;
+}
+
+extern "C" const custom_op_v2 * custom_op_init_v2() {
+    static const custom_op_v2 op = {
+        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_RMS_NORM, GGML_N_TASKS_MAX,
+        supports_rms_norm, compute_rms_norm,
+    };
+    return &op;
+}

@@ -34,7 +34,9 @@ cmake --build ../llama.cpp/build --target llama-cli test-backend-ops ggml-cpu -j
 
 按[快速开始](../README.md#快速开始)构建 CustomCPU 并设置 `GGML_BACKEND_PATH`。该变量指向后端入口库，入口库自动扫描同级的 `operators/` 目录。
 
-编译完成后可运行自带的 ArgMax 测试，无需模型文件。
+后端链接同一套 llama.cpp 的 `ggml` 和 `ggml-base`。原生调度需要宿主加载 `ggml-cpu`。线程数随 llama.cpp 的 `-t` 和 `-tb` 设置切换，详见[调度器指南](schedulers.md)。
+
+编译完成后可运行 ArgMax、RMSNorm 和调度器插件测试，无需模型文件。调度器测试使用独立目录，不改变当前部署。
 
 ```sh
 ctest --test-dir build --output-on-failure
