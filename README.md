@@ -33,7 +33,7 @@ export GGML_BACKEND_PATH="$PWD/build/bin/ggml-custom.so"
 
 ## 新增算子
 
-1. 参考 [ArgMax](operators/argmax.cpp) 或 [RMSNorm](operators/rms_norm.cpp)，在 `operators/` 下实现新算子并导出 `custom_op_init_v2`。
+1. 参考 [ArgMax](operators/argmax.cpp) 或 [RMSNorm](operators/rms_norm.cpp)，在 `operators/` 下声明工作量、实现范围计算并导出 `custom_op_init`。
 2. 在 [CMakeLists.txt](CMakeLists.txt) 中添加 `add_custom_operator(名称)`，名称与源文件名一致，省略 `.cpp`。
 3. 运行 `cmake --build build --target 名称`，重启 llama.cpp 即可加载。
 

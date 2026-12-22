@@ -1,4 +1,5 @@
 #include "loader.h"
+#include "task_ranges.h"
 #include "ggml-cpu.h"
 
 #include <atomic>
@@ -7,6 +8,7 @@
 
 namespace {
 struct cpu_context {
+    int threads = 0;
     ggml_backend_t cpu = nullptr;
     ggml_context * storage = nullptr;
     ggml_cgraph * graph = nullptr;
@@ -17,6 +19,7 @@ struct cpu_context {
     // Only live during the synchronous graph call. The original node retains
     // its op_params, data pointers, views and strides throughout dispatch.
     custom_compute_fn compute = nullptr;
+    task_info info{};
     ggml_tensor * dst = nullptr;
     std::atomic<ggml_status> status{GGML_STATUS_SUCCESS};
 
@@ -29,7 +32,8 @@ struct cpu_context {
 
 void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
     auto & ctx = *static_cast<cpu_context *>(userdata);
-    const auto result = ctx.compute(ctx.dst, ith, nth);
+    const auto task = task_ranges::native(ctx.info, ith, nth);
+    const auto result = ctx.compute(ctx.dst, &task);
     if (result != GGML_STATUS_SUCCESS) {
         auto expected = GGML_STATUS_SUCCESS;
         ctx.status.compare_exchange_strong(expected, result);
@@ -39,6 +43,7 @@ void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
 void * init(int n_threads) {
     std::unique_ptr<cpu_context> ctx(new (std::nothrow) cpu_context);
     if (!ctx) return nullptr;
+    ctx->threads = n_threads;
     ctx->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!ctx->cpu) return nullptr;
 
@@ -72,12 +77,13 @@ void * init(int n_threads) {
     return ctx.release();
 }
 
-ggml_status dispatch(void * state, custom_compute_fn compute, ggml_tensor * dst, int n_tasks) {
+ggml_status dispatch(void * state, custom_compute_fn compute, ggml_tensor * dst, const task_info * info) {
     auto & ctx = *static_cast<cpu_context *>(state);
     ctx.compute = compute;
+    ctx.info = *info;
     ctx.dst = dst;
     ctx.status.store(GGML_STATUS_SUCCESS);
-    ctx.set_threads(ctx.cpu, n_tasks);
+    ctx.set_threads(ctx.cpu, task_ranges::worker_count(*info, ctx.threads));
     const auto status = ggml_backend_graph_compute(ctx.cpu, ctx.graph);
     ctx.dst = nullptr;
     ctx.compute = nullptr;
@@ -85,7 +91,7 @@ ggml_status dispatch(void * state, custom_compute_fn compute, ggml_tensor * dst,
 }
 } // namespace
 
-const custom_scheduler_v1 native_scheduler = {
+const custom_scheduler native_scheduler = {
     GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), init, dispatch,
     [](void * state) { delete static_cast<cpu_context *>(state); },
 };

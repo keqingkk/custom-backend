@@ -1,6 +1,6 @@
-# 算子插件协议 v2
+# 算子插件协议
 
-每个算子动态库必须导出 `custom_op_init_v2`，返回静态只读的 `custom_op_v2` 描述符。接口定义见 [operator_api.h](../operator_api.h)。
+每个算子动态库必须导出 `custom_op_init`，返回静态只读的 `custom_op` 描述符。接口定义见 [operator_api.h](../operator_api.h)。
 
 ## 接口约定
 
@@ -9,11 +9,15 @@
 | `ggml_api_version` | 填写 `GGML_BACKEND_API_VERSION` |
 | `tensor_size` | 填写 `sizeof(ggml_tensor)` |
 | `op` | 指定一个已有的 GGML 算子枚举，如 `GGML_OP_SQR` |
-| `n_tasks` | 单任务填 `1`，并行任务填正整数上限或 `GGML_N_TASKS_MAX` |
 | `supports` | 根据类型、形状、步长和算子参数判断能否处理该节点。此时数据可能尚未分配 |
-| `compute(dst, ith, nth)` | 计算第 `ith` 个分片并返回状态。`nth` 是实际分片数，`0 <= ith < nth` |
+| `get_task_info(dst)` | 返回该节点的工作量与切分约束 |
+| `compute(dst, task)` | 执行调度器分配的范围并返回状态 |
 
-[调度器](schedulers.md)负责并发执行和等待所有分片完成。算子根据 `ith` 和 `nth` 划分工作，各分片应写入互不重叠的区域。只需执行一次的日志可放在 `ith == 0` 分支中。
+`task_info` 的四个字段依次为总工作量 `total_work`、每个任务的最小工作量 `min_grain`、切分点对齐单位 `alignment` 和最大并行度 `max_parallelism`。总工作量为零时跳过计算，其余字段必须为正。总量小于最小粒度时整块执行。
+
+工作单位由算子定义。ArgMax 按行计数，并行度上限为 1。RMSNorm 按 `ne[1]` 的行号划分，每个行号覆盖所有外层切片。下面的平方算子按元素计数。
+
+[调度器](schedulers.md)通过 `task_context` 传入左闭右开范围 `[begin, end)` 和正步长 `step`。同一个工作线程可以多次收到任务。按范围计算，勿用 `worker_id` 和 `num_workers` 再次切分。只需执行一次的日志可放在 `task->begin == 0` 分支中。
 
 `supports` 返回 `false` 时，GGML 可选择其他后端。返回 `true` 表示该节点可以交给插件，最终由 GGML 调度。若 `compute` 失败，后端直接返回错误，不会自动重算。
 
@@ -33,23 +37,23 @@ static bool supports_sqr(const ggml_tensor * dst) {
            ggml_is_contiguous(x) && ggml_is_contiguous(dst);
 }
 
-static ggml_status compute_sqr(ggml_tensor * dst, int ith, int nth) {
+static task_info sqr_tasks(const ggml_tensor * dst) {
+    return {ggml_nelements(dst), 1, 1, GGML_MAX_N_THREADS};
+}
+
+static ggml_status compute_sqr(ggml_tensor * dst, const task_context * task) {
     const auto * x = static_cast<const float *>(dst->src[0]->data);
     auto * y = static_cast<float *>(dst->data);
-    const int64_t n = ggml_nelements(dst);
-    const int64_t chunk = n / nth;
-    const int64_t begin = ith * chunk;
-    const int64_t end = (ith + 1 == nth) ? n : begin + chunk;
-    for (int64_t i = begin; i < end; ++i) {
+    for (int64_t i = task->begin; i < task->end; i += task->step) {
         y[i] = x[i] * x[i];
     }
     return GGML_STATUS_SUCCESS;
 }
 
-extern "C" const custom_op_v2 * custom_op_init_v2() {
-    static const custom_op_v2 op = {
-        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_SQR, GGML_N_TASKS_MAX,
-        supports_sqr, compute_sqr,
+extern "C" const custom_op * custom_op_init() {
+    static const custom_op op = {
+        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_SQR,
+        supports_sqr, sqr_tasks, compute_sqr,
     };
     return &op;
 }

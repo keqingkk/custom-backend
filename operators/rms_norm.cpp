@@ -49,14 +49,18 @@ static void normalize_row(const T * x, T * y, int n, float eps) {
     }
 }
 
+static task_info rms_norm_tasks(const ggml_tensor * dst) {
+    // A work unit covers the same row index in every outer slice.
+    return {dst->ne[1], 1, 1, GGML_MAX_N_THREADS};
+}
+
 template <typename T>
-static void rms_norm_rows(ggml_tensor * dst, float eps, int ith, int nth) {
+static void rms_norm_rows(ggml_tensor * dst, float eps, const task_context * task) {
     const auto * src = dst->src[0];
     const int n = static_cast<int>(src->ne[0]);
     for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
         for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
-            // Match the GGML CPU kernel's cyclic partition along dimension 1.
-            for (int64_t i1 = ith; i1 < src->ne[1]; i1 += nth) {
+            for (int64_t i1 = task->begin; i1 < task->end; i1 += task->step) {
                 const auto * x = static_cast<const char *>(src->data) +
                     i1 * src->nb[1] + i2 * src->nb[2] + i3 * src->nb[3];
                 auto * y = static_cast<char *>(dst->data) +
@@ -67,22 +71,22 @@ static void rms_norm_rows(ggml_tensor * dst, float eps, int ith, int nth) {
     }
 }
 
-static ggml_status compute_rms_norm(ggml_tensor * dst, int ith, int nth) {
-    if (ith == 0) {
+static ggml_status compute_rms_norm(ggml_tensor * dst, const task_context * task) {
+    if (task->begin == 0) {
         std::puts("man what can I say");
         std::fflush(stdout);
     }
 
     const float eps = epsilon(dst);
     const auto run = dst->type == GGML_TYPE_F32 ? rms_norm_rows<float> : rms_norm_rows<ggml_bf16_t>;
-    run(dst, eps, ith, nth);
+    run(dst, eps, task);
     return GGML_STATUS_SUCCESS;
 }
 
-extern "C" const custom_op_v2 * custom_op_init_v2() {
-    static const custom_op_v2 op = {
-        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_RMS_NORM, GGML_N_TASKS_MAX,
-        supports_rms_norm, compute_rms_norm,
+extern "C" const custom_op * custom_op_init() {
+    static const custom_op op = {
+        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_RMS_NORM,
+        supports_rms_norm, rms_norm_tasks, compute_rms_norm,
     };
     return &op;
 }

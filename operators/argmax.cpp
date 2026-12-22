@@ -30,10 +30,14 @@ static bool supports_argmax(const ggml_tensor * dst) {
            dst->ne[0] == src->ne[1] && dst->nb[0] == sizeof(int32_t);
 }
 
-static ggml_status argmax_f32(ggml_tensor * dst, int, int) {
-    print_marker();
+static task_info argmax_tasks(const ggml_tensor * dst) {
+    return {dst->src[0]->ne[1], 1, 1, 1};
+}
+
+static ggml_status argmax_f32(ggml_tensor * dst, const task_context * task) {
+    if (task->begin == 0) print_marker();
     const ggml_tensor * src = dst->src[0];
-    for (int64_t row = 0; row < src->ne[1]; ++row) {
+    for (int64_t row = task->begin; row < task->end; row += task->step) {
         const auto * x = reinterpret_cast<const float *>(
             static_cast<const char *>(src->data) + row * src->nb[1]);
         int index = 0;
@@ -46,10 +50,10 @@ static ggml_status argmax_f32(ggml_tensor * dst, int, int) {
     return GGML_STATUS_SUCCESS;
 }
 
-extern "C" const custom_op_v2 * custom_op_init_v2() {
-    static const custom_op_v2 op = {
-        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_ARGMAX, 1,
-        supports_argmax, argmax_f32,
+extern "C" const custom_op * custom_op_init() {
+    static const custom_op op = {
+        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_ARGMAX,
+        supports_argmax, argmax_tasks, argmax_f32,
     };
     return &op;
 }

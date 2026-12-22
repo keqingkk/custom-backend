@@ -1,0 +1,38 @@
+#pragma once
+
+#include "operator_api.h"
+
+#include <algorithm>
+
+// The backend validates the descriptor and skips empty jobs before dispatch.
+namespace task_ranges {
+inline int worker_count(const task_info & info, int available) {
+    if (info.total_work <= info.min_grain) return 1;
+    // Reserve the last (possibly unaligned) task. Every preceding task needs
+    // ceil(min_grain / alignment) whole blocks. Avoid rounding up by addition.
+    const int64_t blocks_per_task = 1 + (info.min_grain - 1) / info.alignment;
+    const int64_t blocks = (info.total_work - info.min_grain) / info.alignment;
+    return static_cast<int>(std::min<int64_t>(std::min(available, info.max_parallelism),
+                                              1 + blocks / blocks_per_task));
+}
+
+inline task_context contiguous(const task_info & info, int id, int workers) {
+    const int64_t blocks = info.total_work / info.alignment;
+    const int64_t per_worker = blocks / workers;
+    const int64_t extra = blocks % workers;
+    // Earlier workers take one extra block each. Only the final end can be unaligned.
+    const auto boundary = [&](int i) {
+        if (i == workers) return info.total_work;
+        return (per_worker * i + std::min<int64_t>(i, extra)) * info.alignment;
+    };
+    return {boundary(id), boundary(id + 1), 1, id, workers};
+}
+
+inline task_context native(const task_info & info, int ith, int nth) {
+    // Preserve the CPU kernel's cyclic row layout for independently addressable units.
+    if (info.alignment == 1 && info.min_grain == 1) {
+        return {ith, info.total_work, nth, ith, nth};
+    }
+    return contiguous(info, ith, nth);
+}
+} // namespace task_ranges

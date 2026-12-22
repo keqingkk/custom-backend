@@ -10,7 +10,7 @@ constexpr char name[] = "CustomCPU";
 
 struct backend_context {
     int threads = GGML_DEFAULT_N_THREADS;
-    const custom_scheduler_v1 * scheduler = nullptr;
+    const custom_scheduler * scheduler = nullptr;
     void * state = nullptr;
 
     ~backend_context() { reset(); }
@@ -70,11 +70,17 @@ ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
             continue;
         }
         const auto * op = find_operator(node);
-        if (!op || (!ctx.state && !ctx.start())) {
+        if (!op) {
             return GGML_STATUS_FAILED;
         }
-        const int tasks = op->n_tasks == GGML_N_TASKS_MAX ? ctx.threads : std::min(ctx.threads, op->n_tasks);
-        const auto status = ctx.scheduler->dispatch(ctx.state, op->compute, node, tasks);
+        const auto info = op->get_task_info(node);
+        if (info.total_work < 0 || info.min_grain < 1 || info.alignment < 1 || info.max_parallelism < 1) {
+            std::fprintf(stderr, "CustomCPU: invalid task description for %s\n", ggml_op_name(node->op));
+            return GGML_STATUS_FAILED;
+        }
+        if (info.total_work == 0) continue;
+        if (!ctx.state && !ctx.start()) return GGML_STATUS_FAILED;
+        const auto status = ctx.scheduler->dispatch(ctx.state, op->compute, node, &info);
         if (status != GGML_STATUS_SUCCESS) {
             return status;
         }

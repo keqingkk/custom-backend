@@ -71,15 +71,15 @@ bool compatible(const T * api) {
 }
 
 struct registry {
-    std::array<const custom_op_v2 *, GGML_OP_COUNT> ops{};
-    const custom_scheduler_v1 * scheduler = nullptr;
+    std::array<const custom_op *, GGML_OP_COUNT> ops{};
+    const custom_scheduler * scheduler = nullptr;
     size_t count = 0;
 
     bool load_operator(const module_ptr & handle, const char * filename) {
-        auto init = symbol<decltype(&custom_op_init_v2)>(handle, "custom_op_init_v2");
+        auto init = symbol<decltype(&custom_op_init)>(handle, "custom_op_init");
         const auto * op = init ? init() : nullptr;
         if (!compatible(op) || op->op <= GGML_OP_NONE || op->op >= GGML_OP_COUNT ||
-            !op->supports || !op->compute || (op->n_tasks != GGML_N_TASKS_MAX && op->n_tasks < 1)) {
+            !op->supports || !op->get_task_info || !op->compute) {
             std::fprintf(stderr, "CustomCPU: incompatible operator %s\n", filename);
             return false;
         }
@@ -93,7 +93,7 @@ struct registry {
     }
 
     bool load_scheduler(const module_ptr & handle, const char * filename) {
-        auto init = symbol<decltype(&custom_scheduler_init_v1)>(handle, "custom_scheduler_init_v1");
+        auto init = symbol<decltype(&custom_scheduler_init)>(handle, "custom_scheduler_init");
         const auto * api = init ? init() : nullptr;
         if (!compatible(api) || !api->init || !api->dispatch || !api->destroy) {
             std::fprintf(stderr, "CustomCPU: incompatible scheduler %s\n", filename);
@@ -163,11 +163,11 @@ bool has_operators() {
     return plugins().count > 0;
 }
 
-const custom_op_v2 * find_operator(const ggml_tensor * node) {
+const custom_op * find_operator(const ggml_tensor * node) {
     const auto * op = plugins().ops[node->op];
     return op && op->supports(node) ? op : nullptr;
 }
 
-const custom_scheduler_v1 * find_scheduler() {
+const custom_scheduler * find_scheduler() {
     return plugins().scheduler;
 }
