@@ -1,56 +1,200 @@
+#include "native_scheduler.h"
+#include "cpu_kernel_api.h"
 #include "loader.h"
 #include "task_ranges.h"
 #include "ggml-cpu.h"
+#include "ggml-impl.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <new>
+#include <thread>
+#include <vector>
 
-namespace {
-struct cpu_context {
+struct native_context {
+    struct job {
+        int index;
+        int workers;
+        custom_compute_fn compute;
+        task_info info;
+        ggml_tensor * dst;
+        native_context * owner;
+        ggml_tensor proxy;
+        const custom_cpu_kernel * kernel;
+        bool wait_for_errors = false;
+    };
+
     int threads = 0;
+    bool native_rms_norm_mul = false;
     ggml_backend_t cpu = nullptr;
-    ggml_context * storage = nullptr;
-    ggml_cgraph * graph = nullptr;
-    ggml_backend_set_n_threads_t set_threads = nullptr;
     ggml_threadpool_t pool = nullptr;
     decltype(&ggml_threadpool_free) free_pool = nullptr;
 
-    // Only live during the synchronous graph call. The original node retains
-    // its op_params, data pointers, views and strides throughout dispatch.
-    custom_compute_fn compute = nullptr;
-    task_info info{};
-    ggml_tensor * dst = nullptr;
+    std::vector<ggml_tensor *> nodes;
+    std::vector<ggml_tensor *> kernel_nodes;
+    ggml_backend_buffer_t scratch = nullptr;
+    size_t work_size = 0;
+    void * work_data = nullptr;
+    std::vector<job> jobs;
+    ggml_abort_callback abort = nullptr;
+    void * abort_data = nullptr;
     std::atomic<ggml_status> status{GGML_STATUS_SUCCESS};
+    std::atomic<int> finished{0};
 
-    ~cpu_context() {
+    ~native_context() {
+        if (scratch) ggml_backend_buffer_free(scratch);
         if (cpu)     ggml_backend_free(cpu);
         if (pool)    free_pool(pool);
-        if (storage) ggml_free(storage);
     }
 };
 
+namespace {
+bool should_abort(void * userdata) {
+    auto & ctx = *static_cast<native_context *>(userdata);
+    return ctx.status.load() != GGML_STATUS_SUCCESS || (ctx.abort && ctx.abort(ctx.abort_data));
+}
+
 void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
-    auto & ctx = *static_cast<cpu_context *>(userdata);
-    const auto task = task_ranges::native(ctx.info, ith, nth);
-    const auto result = ctx.compute(ctx.dst, &task);
+    auto & job = *static_cast<native_context::job *>(userdata);
+    auto & ctx = *job.owner;
+    if (job.kernel) {
+        // Even a single-task kernel sees the actual graph team, as in ggml-cpu.
+        // Every worker must enter kernels that synchronize on the GGML pool.
+        const ggml_compute_params params{
+            ith, nth, ctx.work_size, ctx.work_data, ctx.pool, false,
+        };
+        job.kernel->forward(&params, job.dst);
+        return;
+    }
+    // GGML chooses one team for the graph. Respect each plugin's own limit.
+    const int active = std::min(job.workers, nth);
+    if (ith >= active) return;
+    const auto task = task_ranges::native(job.info, ith, active);
+    const auto result = job.compute(job.dst, &task);
     if (result != GGML_STATUS_SUCCESS) {
         auto expected = GGML_STATUS_SUCCESS;
         ctx.status.compare_exchange_strong(expected, result);
     }
+
+    // GGML checks for abort on worker 0 BEFORE its inter-node barrier.
+    // Only fallible range plugins need an earlier rendezvous for late errors.
+    if (job.wait_for_errors && active > 1) {
+        if (ith != 0) {
+            ctx.finished.fetch_add(1);
+        } else {
+            while (ctx.finished.load() != active - 1) std::this_thread::yield();
+            ctx.finished.store(0);
+        }
+    }
 }
 
-void * init(int n_threads) {
-    std::unique_ptr<cpu_context> ctx(new (std::nothrow) cpu_context);
+// Leave both original tensors in place so ggml_cpu_try_fuse_ops can consume
+// them in one step. Match its eligibility checks before bypassing any plugin.
+bool can_fuse_rms_norm_mul(const native_context & ctx, const ggml_cgraph & graph, int i) {
+    if (!ctx.native_rms_norm_mul || !graph.use_counts || !graph.visited_hash_set.size ||
+        !ggml_can_fuse(&graph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL})) {
+        return false;
+    }
+    const auto * norm = graph.nodes[i];
+    const auto * mul = graph.nodes[i + 1];
+    const auto * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    return norm->src[0]->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
+           mul->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
+           weight->ne[0] == norm->ne[0] && weight->nb[0] == sizeof(float) &&
+           ggml_backend_supports_op(ctx.cpu, norm) && ggml_backend_supports_op(ctx.cpu, mul);
+}
+
+ggml_status prepare(native_context & ctx, ggml_cgraph & graph) {
+    const custom_cpu_kernel * planner = nullptr;
+    for (int i = 0; i < graph.n_nodes; ++i) {
+        auto * node = graph.nodes[i];
+        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_op_is_empty(node->op)) continue;
+        if (node->op == GGML_OP_RMS_NORM && can_fuse_rms_norm_mul(ctx, graph, i)) {
+            ++i;
+            continue;
+        }
+        const auto * op = find_operator(node);
+        if (!op) {
+            if (!ggml_backend_supports_op(ctx.cpu, node)) return GGML_STATUS_FAILED;
+            const auto * kernel = find_cpu_kernel(node);
+            if (kernel && ctx.pool) {
+                planner = kernel;
+                ctx.kernel_nodes.push_back(node);
+                ctx.jobs.push_back({i, 0, nullptr, {}, node, &ctx, *node, kernel});
+            }
+            continue;
+        }
+        const auto info = op->get_task_info(node);
+        if (!task_ranges::valid(info)) {
+            std::fprintf(stderr, "CustomCPU: invalid task description for %s\n", ggml_op_name(node->op));
+            return GGML_STATUS_FAILED;
+        }
+        const int workers = task_ranges::worker_count(info, ctx.threads);
+        ctx.jobs.push_back({i, workers, op->compute, info, node, &ctx, *node, nullptr,
+                            workers > 1 && !range_op_is_infallible(node->op)});
+    }
+    if (ctx.jobs.empty()) return GGML_STATUS_SUCCESS;
+
+    // CUSTOM nodes hide the original workspace requirements from GGML. Plan
+    // the original kernels together and reuse one buffer across node barriers.
+    int kernel_threads = 1;
+    if (planner) {
+        ggml_cgraph kernels = graph;
+        kernels.nodes = ctx.kernel_nodes.data();
+        kernels.n_nodes = static_cast<int>(ctx.kernel_nodes.size());
+        kernels.uid = 0;
+        const auto plan = planner->plan(&kernels, ctx.threads, ctx.pool);
+        kernel_threads = plan.n_threads;
+        if (plan.work_size && (!ctx.scratch || ggml_backend_buffer_get_size(ctx.scratch) < plan.work_size)) {
+            auto buffer = ggml_backend_alloc_buffer(ctx.cpu, plan.work_size);
+            if (!buffer) return GGML_STATUS_ALLOC_FAILED;
+            if (ctx.scratch) ggml_backend_buffer_free(ctx.scratch);
+            ctx.scratch = buffer;
+        }
+        // The allocation can outlive a larger graph. Kernels such as transposed
+        // convolution clear wsize bytes, so expose only this plan's workspace.
+        ctx.work_size = plan.work_size;
+        ctx.work_data = plan.work_size ? ggml_backend_buffer_get_base(ctx.scratch) : nullptr;
+    }
+
+    // Only replace entries in a private node array. Downstream src pointers,
+    // original op_params, storage, views and GGML's use counts remain intact.
+    ctx.nodes.assign(graph.nodes, graph.nodes + graph.n_nodes);
+    graph.nodes = ctx.nodes.data();
+    graph.uid = 0;
+    // No more vector growth once userdata addresses are published.
+    for (auto & job : ctx.jobs) {
+        graph.nodes[job.index] = &job.proxy;
+        if (!job.kernel && !job.info.total_work) {
+            job.proxy.op = GGML_OP_NONE;
+            continue;
+        }
+        job.proxy.op = GGML_OP_CUSTOM;
+        const ggml_custom_op_params params{run_shard, job.kernel ? kernel_threads : job.workers, &job};
+        ggml_set_op_params(&job.proxy, &params, sizeof(params));
+    }
+    return GGML_STATUS_SUCCESS;
+}
+} // namespace
+
+native_context * native_init(int n_threads) {
+    std::unique_ptr<native_context> ctx(new (std::nothrow) native_context);
     if (!ctx) return nullptr;
     ctx->threads = n_threads;
     ctx->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!ctx->cpu) return nullptr;
+    const char * disable = std::getenv("GGML_CPU_DISABLE_FUSION");
+    ctx->native_rms_norm_mul = allows_native_rms_norm_mul() && (!disable || std::atoi(disable) != 1);
 
     const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->cpu));
     auto proc = [reg](const char * name) { return ggml_backend_reg_get_proc_address(reg, name); };
-    ctx->set_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(proc("ggml_backend_set_n_threads"));
-    if (!ctx->set_threads) return nullptr;
+    const auto set_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(proc("ggml_backend_set_n_threads"));
+    const auto set_abort = reinterpret_cast<ggml_backend_set_abort_callback_t>(proc("ggml_backend_set_abort_callback"));
+    if (!set_threads || !set_abort) return nullptr;
+    set_threads(ctx->cpu, n_threads);
+    set_abort(ctx->cpu, should_abort, ctx.get());
 
     // CPU is dynamically loaded. Use its registry instead of linking ggml-cpu.
     const auto create = reinterpret_cast<decltype(&ggml_threadpool_new)>(proc("ggml_threadpool_new"));
@@ -64,34 +208,31 @@ void * init(int n_threads) {
         attach(ctx->cpu, ctx->pool);
     }
 
-    // Reuse a single callback node. GGML schedules it without allocating a
-    // second set of tensors or traversing the original graph's dependencies.
-    const size_t bytes = ggml_graph_overhead_custom(1, false) + ggml_tensor_overhead();
-    ctx->storage = ggml_init({bytes, nullptr, true});
-    if (!ctx->storage) return nullptr;
-    ctx->graph = ggml_new_graph_custom(ctx->storage, 1, false);
-    auto * task = ggml_custom_4d(ctx->storage, GGML_TYPE_F32, 1, 1, 1, 1, nullptr, 0,
-                                 run_shard, GGML_N_TASKS_MAX, ctx.get());
-    task->flags |= GGML_TENSOR_FLAG_COMPUTE;
-    ggml_graph_add_node(ctx->graph, task);
     return ctx.release();
 }
 
-ggml_status dispatch(void * state, custom_compute_fn compute, ggml_tensor * dst, const task_info * info) {
-    auto & ctx = *static_cast<cpu_context *>(state);
-    ctx.compute = compute;
-    ctx.info = *info;
-    ctx.dst = dst;
-    ctx.status.store(GGML_STATUS_SUCCESS);
-    ctx.set_threads(ctx.cpu, task_ranges::worker_count(*info, ctx.threads));
-    const auto status = ggml_backend_graph_compute(ctx.cpu, ctx.graph);
-    ctx.dst = nullptr;
-    ctx.compute = nullptr;
-    return status == GGML_STATUS_SUCCESS ? ctx.status.load() : status;
+void native_free(native_context * ctx) {
+    delete ctx;
 }
-} // namespace
 
-const custom_scheduler native_scheduler = {
-    GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), init, dispatch,
-    [](void * state) { delete static_cast<cpu_context *>(state); },
-};
+ggml_status native_compute(native_context * ctx, ggml_cgraph * graph,
+                           ggml_abort_callback abort, void * abort_data) {
+    ggml_cgraph mixed = *graph;
+    ctx->status.store(GGML_STATUS_SUCCESS);
+    ctx->abort = abort;
+    ctx->abort_data = abort_data;
+    ggml_status status;
+    try {
+        status = prepare(*ctx, mixed);
+        if (status == GGML_STATUS_SUCCESS) {
+            status = ggml_backend_graph_compute(ctx->cpu, &mixed);
+        }
+    } catch (const std::bad_alloc &) {
+        status = GGML_STATUS_ALLOC_FAILED;
+    }
+    ctx->nodes.clear();
+    ctx->kernel_nodes.clear();
+    ctx->jobs.clear();
+    const auto plugin_status = ctx->status.load();
+    return plugin_status != GGML_STATUS_SUCCESS ? plugin_status : status;
+}

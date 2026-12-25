@@ -1,12 +1,16 @@
-# 构建与测试
+# 构建指南
 
-以下命令均在 `custom-backend/` 下执行，假设 llama.cpp 位于 `../llama.cpp/`。需要 CMake 3.20+、Ninja 和支持 C++17 的编译器。
+以下命令在 `custom-backend/` 下执行，假设同级目录中有 `llama.cpp/`。需要 CMake 3.20 或更高版本、Ninja、支持 C11 和 C++17 的编译器。
 
-参考版本为 llama.cpp `dd6b0fadf`。Windows x64 已验证，Linux x86-64 尚未实测。跨平台构建时请使用各自的构建目录。
+后端使用 GGML 内部头文件，参考版本为 llama.cpp `dd6b0fadf`。请使用同一份源码和兼容的工具链构建宿主、后端与插件。升级 GGML 后应重新编译并核对插件接口。
 
-## Windows
+## 准备 llama.cpp
 
-使用 PowerShell 和 WinLibs MinGW-w64。以下命令优先使用 WinLibs 自带的 CMake，并包含中文路径和资源编译的兼容选项。
+开启共享库和后端动态加载。宿主程序需要能找到 `ggml`、`ggml-base` 和 `ggml-cpu` 动态库。
+
+### Windows
+
+使用 PowerShell 和 WinLibs MinGW-w64。以下选项兼顾中文路径和 Windows 资源编译。
 
 ```powershell
 $tools = Split-Path (Get-Command g++.exe).Source
@@ -14,32 +18,43 @@ $env:Path = "$tools;$env:Path"
 
 cmake -S ../llama.cpp -B ../llama.cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
     -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF `
-    -DLLAMA_BUILD_TESTS=ON -DLLAMA_USE_PREBUILT_UI=OFF `
-    -DCMAKE_UNITY_BUILD_RELOCATABLE=ON '-DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0A00' '-DCMAKE_RC_FLAGS=--use-temp-file'
-cmake --build ../llama.cpp/build --target llama-cli test-backend-ops ggml-cpu -j 8
+    -DLLAMA_USE_PREBUILT_UI=OFF -DCMAKE_UNITY_BUILD_RELOCATABLE=ON `
+    '-DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0A00' '-DCMAKE_RC_FLAGS=--use-temp-file'
+cmake --build ../llama.cpp/build --target llama-cli ggml-cpu
 ```
 
-## Linux
+### Linux
 
 使用 Bash 和 GCC/G++。
 
 ```bash
 cmake -S ../llama.cpp -B ../llama.cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF \
-    -DLLAMA_BUILD_TESTS=ON -DLLAMA_USE_PREBUILT_UI=OFF
-cmake --build ../llama.cpp/build --target llama-cli test-backend-ops ggml-cpu -j 8
+    -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build ../llama.cpp/build --target llama-cli ggml-cpu
 ```
 
-## 构建并验证 CustomCPU
+## 构建后端
 
-按[快速开始](../README.md#快速开始)构建 CustomCPU 并设置 `GGML_BACKEND_PATH`。该变量指向后端入口库，入口库自动扫描同级的 `operators/` 目录。
+按[快速开始](../README.md#快速开始)编译 `ggml-custom` 并设置 `GGML_BACKEND_PATH`。使用其他目录时，在配置 CustomCPU 时通过 `-DGGML_DIR=路径` 指定含 `include/` 和 `src/` 的 GGML 源码目录，通过 `-DLLAMA_BUILD_DIR=路径` 指定 llama.cpp 构建目录。
 
-后端链接同一套 llama.cpp 的 `ggml` 和 `ggml-base`。原生调度需要宿主加载 `ggml-cpu`。线程数随 llama.cpp 的 `-t` 和 `-tb` 设置切换，详见[调度器指南](schedulers.md)。
-
-编译完成后可运行任务范围、ArgMax、RMSNorm 和调度器插件测试，无需模型文件。调度器测试使用独立目录，不改变当前部署。
+默认构建仅生成后端。需要编译两个接口示例时，建议使用单独的构建目录。
 
 ```sh
-ctest --test-dir build --output-on-failure
+cmake -S . -B build-examples -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUSTOM_BACKEND_BUILD_EXAMPLES=ON
+cmake --build build-examples
 ```
 
-如果 CTest 找不到测试，请先确认 `../llama.cpp/build/bin/` 中已有 `test-backend-ops`，再重新配置 CustomCPU。新增插件的测试方法见[开发示例](operators.md#构建与测试)。
+把 `GGML_BACKEND_PATH` 改为 `build-examples/bin/` 下的后端入口文件即可加载同目录下 `operators/` 中的示例。切回原入口文件即可恢复原部署。
+
+## 框架回归检查
+
+开发框架时可显式开启 `BUILD_TESTING`。此选项同时构建接口示例和测试程序。若要运行 GGML 的算子检查，先在配置 llama.cpp 时启用 `-DLLAMA_BUILD_TESTS=ON` 并编译 `test-backend-ops`，然后再配置本项目。
+
+```sh
+cmake -S . -B build-check -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-check
+ctest --test-dir build-check --output-on-failure
+```
+
+可选的 `TEST_SCHEDULER` 和 `TEST_CONV_TRANSPOSE_1D` 接受本地插件动态库的完整路径，分别用于调度器集成检查和工作区复用检查。调度器检查需要 `test-backend-ops`。这些检查将指定的库复制到独立目录中加载。

@@ -3,3 +3,9 @@
 
 # Local llama.cpp checkout
 /llama.cpp/
+
+# Local plugin sources and binaries. Only the two API examples are tracked.
+/operators/*
+!/operators/argmax.cpp
+!/operators/rms_norm.cpp
+/schedulers/*

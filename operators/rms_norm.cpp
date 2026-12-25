@@ -1,9 +1,9 @@
 #include "operator_api.h"
+#include "operator_features.h"
 #include "ggml-cpu/vec.h"
 
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <type_traits>
 
@@ -72,15 +72,14 @@ static void rms_norm_rows(ggml_tensor * dst, float eps, const task_context * tas
 }
 
 static ggml_status compute_rms_norm(ggml_tensor * dst, const task_context * task) {
-    if (task->begin == 0) {
-        std::puts("man what can I say");
-        std::fflush(stdout);
-    }
-
     const float eps = epsilon(dst);
     const auto run = dst->type == GGML_TYPE_F32 ? rms_norm_rows<float> : rms_norm_rows<ggml_bf16_t>;
     run(dst, eps, task);
     return GGML_STATUS_SUCCESS;
+}
+
+extern "C" CUSTOM_FEATURE_EXPORT uint32_t custom_op_features() {
+    return CUSTOM_OP_INFALLIBLE | CUSTOM_OP_NATIVE_RMS_NORM_MUL;
 }
 
 extern "C" const custom_op * custom_op_init() {

@@ -6,6 +6,10 @@
 
 // The backend validates the descriptor and skips empty jobs before dispatch.
 namespace task_ranges {
+inline bool valid(const task_info & info) {
+    return info.total_work >= 0 && info.min_grain > 0 && info.alignment > 0 && info.max_parallelism > 0;
+}
+
 inline int worker_count(const task_info & info, int available) {
     if (info.total_work <= info.min_grain) return 1;
     // Reserve the last (possibly unaligned) task. Every preceding task needs

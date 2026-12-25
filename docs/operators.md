@@ -1,79 +1,52 @@
 # 算子插件协议
 
-每个算子动态库必须导出 `custom_op_init`，返回静态只读的 `custom_op` 描述符。接口定义见 [operator_api.h](../operator_api.h)。
+每个动态库注册一个已有的 GGML 算子枚举。根据插件需要的执行环境选择接口。
 
-## 接口约定
+| 接口 | 适用场景 | 支持的调度模式 |
+| --- | --- | --- |
+| [custom_op_init](../operator_api.h) | 按逻辑工作范围独立计算 | 默认模式、外部调度器 |
+| [custom_cpu_kernel_init](../cpu_kernel_api.h) | 依赖 GGML 线程组、同步或共享工作区 | 默认模式 |
 
-| 字段 | 要求 |
+## 范围插件
+
+参考 [argmax.cpp](../operators/argmax.cpp) 和 [rms_norm.cpp](../operators/rms_norm.cpp)，以 C 链接方式导出 `custom_op_init`，返回静态只读的 `custom_op` 描述符。
+
+| 字段 | 约定 |
 | --- | --- |
-| `ggml_api_version` | 填写 `GGML_BACKEND_API_VERSION` |
-| `tensor_size` | 填写 `sizeof(ggml_tensor)` |
-| `op` | 指定一个已有的 GGML 算子枚举，如 `GGML_OP_SQR` |
-| `supports` | 根据类型、形状、步长和算子参数判断能否处理该节点。此时数据可能尚未分配 |
-| `get_task_info(dst)` | 返回该节点的工作量与切分约束 |
-| `compute(dst, task)` | 执行调度器分配的范围并返回状态 |
+| `ggml_api_version`、`tensor_size` | 分别填写 `GGML_BACKEND_API_VERSION` 和 `sizeof(ggml_tensor)` |
+| `op` | 要接管的 GGML 算子枚举 |
+| `supports(dst)` | 判断是否支持张量类型、形状、步长和算子参数。数据可能尚未分配 |
+| `get_task_info(dst)` | 返回工作量、最小粒度、对齐要求和并行度上限 |
+| `compute(dst, task)` | 计算分配到的范围并返回 `ggml_status` |
 
-`task_info` 的四个字段依次为总工作量 `total_work`、每个任务的最小工作量 `min_grain`、切分点对齐单位 `alignment` 和最大并行度 `max_parallelism`。总工作量为零时跳过计算，其余字段必须为正。总量小于最小粒度时整块执行。
+`task_info` 中，`total_work` 为零时跳过计算，负数无效。`min_grain`、`alignment` 和 `max_parallelism` 必须为正。工作单位由插件定义。例如两个示例都按行划分，RMSNorm 的一个行号覆盖所有外层切片。
 
-工作单位由算子定义。ArgMax 按行计数，并行度上限为 1。RMSNorm 按 `ne[1]` 的行号划分，每个行号覆盖所有外层切片。下面的平方算子按元素计数。
+[调度器](schedulers.md)通过 `task_context` 给出左闭右开区间 `[begin, end)` 和正步长 `step`。按 `begin, begin + step, …` 处理工作，不要再按 `worker_id` 二次切分。同一个工作线程可能多次收到任务。
 
-[调度器](schedulers.md)通过 `task_context` 传入左闭右开范围 `[begin, end)` 和正步长 `step`。同一个工作线程可以多次收到任务。按范围计算，勿用 `worker_id` 和 `num_workers` 再次切分。只需执行一次的日志可放在 `task->begin == 0` 分支中。
+## CPU 内核插件
 
-`supports` 返回 `false` 时，GGML 可选择其他后端。返回 `true` 表示该节点可以交给插件，最终由 GGML 调度。若 `compute` 失败，后端直接返回错误，不会自动重算。
+导出 `custom_cpu_kernel_init`，填写 GGML 版本、张量大小、`sizeof(ggml_compute_params)`、算子枚举、`forward` 和 `plan`。使用 `CUSTOM_CPU_KERNEL(枚举后缀, 前向函数)` 宏可将规划函数设为 `ggml_graph_plan`。使用该宏时需自行链接与宿主匹配的 `ggml-cpu` 库。
 
-注册函数和回调不得向库外抛出异常。输入和输出张量由 GGML 管理，插件不得释放或长期持有。
+此接口没有按节点匹配的 `supports` 回调。插件必须能处理该枚举下原生 CPU 支持且使用普通宿主存储的所有输入。如果只支持部分类型或布局，请使用范围插件。
 
-## 示例：逐元素平方
+后端将同一子图的内核插件节点一起规划。各模块须使用兼容的规划函数。`forward` 接收实际线程编号、线程数、工作区和线程池。所有工作线程都会进入回调，使用屏障时必须保证所有线程按相同顺序到达。工作区随上下文复用，`wsize` 表示本次计划大小，为零时 `wdata` 为空。
 
-新建 `operators/sqr.cpp`，实现 `GGML_OP_SQR`。本例仅支持连续的 F32 张量。
+## 可选能力声明
 
-```cpp
-#include "operator_api.h"
+两类插件都可以导出 `extern "C" CUSTOM_FEATURE_EXPORT uint32_t custom_op_features()`，返回 [operator_features.h](../operator_features.h) 中标志的按位或。省略时所有标志默认为零。
 
-static bool supports_sqr(const ggml_tensor * dst) {
-    const auto * x = dst->src[0];
-    return x && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           ggml_are_same_shape(x, dst) &&
-           ggml_is_contiguous(x) && ggml_is_contiguous(dst);
-}
+- `CUSTOM_OP_NATIVE_RMS_NORM_MUL` 允许 GGML 的 F32 融合内核替代本插件。涉及两个枚举的已注册实现全部同意且满足融合条件时，两个节点都会保留原生实现。依赖回调副作用的插件应保留默认设置。
+- `CUSTOM_OP_INFALLIBLE` 仅适用于范围插件。只有在 `supports` 通过后所有线程的 `compute` 都保证成功时才可声明。后端将省略额外的错误汇总，错误声明可能导致后续节点提前执行。
 
-static task_info sqr_tasks(const ggml_tensor * dst) {
-    return {ggml_nelements(dst), 1, 1, GGML_MAX_N_THREADS};
-}
+## 构建与部署
 
-static ggml_status compute_sqr(ggml_tensor * dst, const task_context * task) {
-    const auto * x = static_cast<const float *>(dst->src[0]->data);
-    auto * y = static_cast<float *>(dst->data);
-    for (int64_t i = task->begin; i < task->end; i += task->step) {
-        y[i] = x[i] * x[i];
-    }
-    return GGML_STATUS_SUCCESS;
-}
+1. 在 `operators/` 下创建自己的 `my_op.cpp` 或 `my_op.c`。仓库默认忽略该目录中的本地插件源码。
+2. 在 [CMakeLists.txt](../CMakeLists.txt) 的函数定义之后添加 `add_custom_operator(my_op)`。该函数设置导出宏 `CUSTOM_OP_BUILD` 并链接 `ggml-base`。按需为目标添加额外依赖。
+3. 配置后执行 `cmake --build build --target my_op`，产物位于 `build/bin/operators/`。也可直接将兼容的插件放入此目录，重启宿主进程。
 
-extern "C" const custom_op * custom_op_init() {
-    static const custom_op op = {
-        GGML_BACKEND_API_VERSION, sizeof(ggml_tensor), GGML_OP_SQR,
-        supports_sqr, sqr_tasks, compute_sqr,
-    };
-    return &op;
-}
-```
+## 加载与回退
 
-## 构建与测试
-
-在 [CMakeLists.txt](../CMakeLists.txt) 中添加 `add_custom_operator(sqr)`。该函数会设置 Windows 导出宏 `CUSTOM_OP_BUILD`，并将插件输出到 `build/bin/operators/`。
-
-完成[快速开始](../README.md#快速开始)后，在同一终端的 `custom-backend/` 目录下执行以下命令。
-
-```sh
-cmake --build build --target sqr
-../llama.cpp/build/bin/test-backend-ops test -b CustomCPU -o SQR
-```
-
-检查 F32 用例是否通过。其他精度显示 `not supported` 符合本例的支持范围。
-
-## 加载规则
-
-- 加载器仅扫描入口库同级 `operators/` 下的普通文件，跳过子目录和符号链接。扩展名须为小写 `.dll` 或 `.so`。只放入可信插件，替换后重启进程。
-- 算子由 `op` 字段识别，文件名可自定。同一枚举有多个实现时，按文件名排序，只注册第一个通过校验的实现。
-- 插件与后端应使用同一版本的 GGML 头文件和兼容的工具链。加载器会检查 API 版本和张量大小，升级 llama.cpp 后建议一起重新编译。
+- 加载器只扫描后端入口同级 `operators/` 下的普通文件，跳过符号链接和子目录。扩展名须与平台匹配，如 `.dll` 或 `.so`。只放入可信插件。
+- 同一接口、同一算子枚举按文件名排序，选用首个通过校验的实现。单个库同时导出两个入口时，优先解析 CPU 内核入口。
+- 默认模式先查询范围插件，再为原生 CPU 支持的节点查询 CPU 内核插件，最后使用原生实现。专用打包缓冲区交给原生实现。外部调度器仅使用范围插件。
+- 回调不得向库外抛出异常，不得释放或长期持有 GGML 张量。计算失败后直接返回错误，避免对原地操作重复计算。

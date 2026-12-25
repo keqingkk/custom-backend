@@ -2,25 +2,6 @@
 #include "ggml-cpu/vec.h"
 
 #include <climits>
-#include <cstdio>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
-
-static void print_marker() {
-#ifdef _WIN32
-    // Write Unicode directly even when the console uses a legacy code page.
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD written;
-    constexpr wchar_t line[] = L"开发5G\r\n";
-    if (WriteConsoleW(out, line, sizeof(line) / sizeof(line[0]) - 1, &written, nullptr)) {
-        return;
-    }
-#endif
-    std::fputs("开发5G\n", stdout);
-    std::fflush(stdout);
-}
 
 static bool supports_argmax(const ggml_tensor * dst) {
     const auto * src = dst->src[0];
@@ -35,7 +16,6 @@ static task_info argmax_tasks(const ggml_tensor * dst) {
 }
 
 static ggml_status argmax_f32(ggml_tensor * dst, const task_context * task) {
-    if (task->begin == 0) print_marker();
     const ggml_tensor * src = dst->src[0];
     for (int64_t row = task->begin; row < task->end; row += task->step) {
         const auto * x = reinterpret_cast<const float *>(

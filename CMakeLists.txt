@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(custom_cpu LANGUAGES CXX)
+project(custom_cpu LANGUAGES C CXX)
+set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -32,52 +33,81 @@ endif()
 
 # Keep plugin paths independent of the generator's configuration subdirectory.
 set(output_dir "$<1:${CMAKE_BINARY_DIR}/bin>")
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/schedulers")
-add_library(ggml-custom MODULE backend.cpp loader.cpp native_scheduler.cpp)
-target_link_libraries(ggml-custom PRIVATE plugin_deps ${CMAKE_DL_LIBS})
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/operators" "${CMAKE_BINARY_DIR}/bin/schedulers")
+add_library(backend_deps INTERFACE)
+target_link_libraries(backend_deps INTERFACE plugin_deps)
 if(MINGW)
-    target_link_libraries(ggml-custom PRIVATE ggml)
-    set_property(TARGET ggml-custom APPEND PROPERTY LINK_DEPENDS "${GGML_LIBRARY}")
+    target_link_libraries(backend_deps INTERFACE ggml)
+    set_property(TARGET backend_deps PROPERTY INTERFACE_LINK_DEPENDS "${GGML_LIBRARY}")
 else()
-    target_link_libraries(ggml-custom PRIVATE "${GGML_LIBRARY}")
+    target_link_libraries(backend_deps INTERFACE "${GGML_LIBRARY}")
 endif()
+add_library(ggml-custom MODULE backend.cpp loader.cpp native_scheduler.cpp)
+target_link_libraries(ggml-custom PRIVATE backend_deps ${CMAKE_DL_LIBS})
 target_compile_definitions(ggml-custom PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD
     GGML_BACKEND_SHARED CUSTOM_OP_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 set_target_properties(ggml-custom PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${output_dir}")
 
 function(add_custom_operator name)
-    add_library(${name} MODULE operators/${name}.cpp)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operators/${name}.c")
+        add_library(${name} MODULE operators/${name}.c)
+    else()
+        add_library(${name} MODULE operators/${name}.cpp)
+    endif()
     target_link_libraries(${name} PRIVATE plugin_deps)
     target_compile_definitions(${name} PRIVATE CUSTOM_OP_BUILD)
     set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${output_dir}/operators")
 endfunction()
 
-add_custom_operator(argmax)
-add_custom_operator(rms_norm)
-
-# Build the sample separately from the scanned directory. Installing it is opt-in.
-find_package(Threads REQUIRED)
+# Keep scheduler deployment explicit since it changes the dispatch mode.
 function(add_custom_scheduler name)
+    find_package(Threads REQUIRED)
     add_library(${name} MODULE schedulers/${name}.cpp)
     target_link_libraries(${name} PRIVATE plugin_deps Threads::Threads)
     target_compile_definitions(${name} PRIVATE CUSTOM_SCHEDULER_BUILD)
-    set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/examples>")
+    set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/schedulers>")
 endfunction()
-add_custom_scheduler(scheduler)
 
-set(TEST_OPS "${LLAMA_BUILD_DIR}/bin/test-backend-ops${CMAKE_EXECUTABLE_SUFFIX}")
-if(EXISTS "${TEST_OPS}")
+option(CUSTOM_BACKEND_BUILD_EXAMPLES "Build the two plugin API examples" OFF)
+option(BUILD_TESTING "Build framework tests and their example plugins" OFF)
+if(CUSTOM_BACKEND_BUILD_EXAMPLES OR BUILD_TESTING)
+    add_custom_operator(argmax)
+    add_custom_operator(rms_norm)
+endif()
+
+if(BUILD_TESTING)
     enable_testing()
+    find_package(Threads REQUIRED)
+    set(TEST_SCHEDULER "" CACHE FILEPATH "Optional scheduler module for integration tests")
+    set(TEST_CONV_TRANSPOSE_1D "" CACHE FILEPATH "Optional CPU kernel module for the workspace regression test")
     add_executable(test-task-ranges tests/task_ranges.cpp)
     target_link_libraries(test-task-ranges PRIVATE plugin_deps)
     add_test(NAME task_ranges COMMAND test-task-ranges)
-    add_test(NAME argmax COMMAND "${TEST_OPS}" test -b CustomCPU -o ARGMAX)
-    add_test(NAME rms_norm COMMAND "${TEST_OPS}" test -b CustomCPU -o RMS_NORM)
-    set_tests_properties(argmax rms_norm PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:ggml-custom>"
-        ENVIRONMENT "GGML_BACKEND_PATH=./$<TARGET_FILE_NAME:ggml-custom>")
-    add_test(NAME scheduler_plugin COMMAND "${CMAKE_COMMAND}"
-        "-DTEST_OPS=${TEST_OPS}" "-DBACKEND=$<TARGET_FILE:ggml-custom>"
+    add_executable(test-native-graph tests/native_graph.cpp)
+    target_link_libraries(test-native-graph PRIVATE backend_deps)
+    add_library(failing-sqr MODULE tests/failing_sqr.cpp)
+    target_link_libraries(failing-sqr PRIVATE plugin_deps Threads::Threads)
+    target_compile_definitions(failing-sqr PRIVATE CUSTOM_OP_BUILD)
+    set_target_properties(failing-sqr PROPERTIES PREFIX "")
+    add_test(NAME native_graph COMMAND "${CMAKE_COMMAND}"
+        "-DTEST=$<TARGET_FILE:test-native-graph>" "-DLLAMA_BIN=${LLAMA_BUILD_DIR}/bin"
+        "-DBACKEND=$<TARGET_FILE:ggml-custom>" "-DFAILURE=$<TARGET_FILE:failing-sqr>"
         "-DARGMAX=$<TARGET_FILE:argmax>" "-DRMS_NORM=$<TARGET_FILE:rms_norm>"
-        "-DSCHEDULER=$<TARGET_FILE:scheduler>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scheduler.cmake")
-    set_tests_properties(argmax rms_norm scheduler_plugin PROPERTIES TIMEOUT 60)
+        "-DCONV_TRANSPOSE_1D=${TEST_CONV_TRANSPOSE_1D}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_graph.cmake")
+    set_tests_properties(native_graph PROPERTIES TIMEOUT 60)
+    set(TEST_OPS "${LLAMA_BUILD_DIR}/bin/test-backend-ops${CMAKE_EXECUTABLE_SUFFIX}")
+    if(EXISTS "${TEST_OPS}")
+        add_test(NAME argmax COMMAND "${TEST_OPS}" test -b CustomCPU -o ARGMAX)
+        add_test(NAME rms_norm COMMAND "${TEST_OPS}" test -b CustomCPU -o RMS_NORM)
+        set_tests_properties(argmax rms_norm PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:ggml-custom>"
+            ENVIRONMENT "GGML_BACKEND_PATH=./$<TARGET_FILE_NAME:ggml-custom>" TIMEOUT 60)
+        if(TEST_SCHEDULER)
+            add_test(NAME scheduler_plugin COMMAND "${CMAKE_COMMAND}"
+                "-DTEST_OPS=${TEST_OPS}" "-DBACKEND=$<TARGET_FILE:ggml-custom>"
+                "-DARGMAX=$<TARGET_FILE:argmax>" "-DRMS_NORM=$<TARGET_FILE:rms_norm>"
+                "-DSCHEDULER=${TEST_SCHEDULER}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scheduler.cmake")
+            set_tests_properties(scheduler_plugin PROPERTIES TIMEOUT 60)
+        endif()
+    endif()
 endif()

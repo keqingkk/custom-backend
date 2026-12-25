@@ -1,4 +1,6 @@
 #include "loader.h"
+#include "cpu_kernel_api.h"
+#include "operator_features.h"
 
 #include <algorithm>
 #include <array>
@@ -72,10 +74,41 @@ bool compatible(const T * api) {
 
 struct registry {
     std::array<const custom_op *, GGML_OP_COUNT> ops{};
+    std::array<const custom_cpu_kernel *, GGML_OP_COUNT> kernels{};
+    std::array<bool, GGML_OP_COUNT> infallible{};
+    bool native_rms_norm_mul = true;
     const custom_scheduler * scheduler = nullptr;
     size_t count = 0;
 
+    void load_features(const module_ptr & handle, ggml_op op, bool range) {
+        const auto get = symbol<custom_op_features_fn>(handle, "custom_op_features");
+        const uint32_t flags = get ? get() : 0;
+        if (range) infallible[op] = (flags & CUSTOM_OP_INFALLIBLE) != 0;
+        // A single replacement that needs its own callback vetoes fusion.
+        if (op == GGML_OP_RMS_NORM || op == GGML_OP_MUL) {
+            native_rms_norm_mul &= (flags & CUSTOM_OP_NATIVE_RMS_NORM_MUL) != 0;
+        }
+    }
+
     bool load_operator(const module_ptr & handle, const char * filename) {
+        auto cpu_init = symbol<decltype(&custom_cpu_kernel_init)>(handle, "custom_cpu_kernel_init");
+        if (cpu_init) {
+            const auto * kernel = cpu_init();
+            if (!compatible(kernel) || kernel->params_size != sizeof(ggml_compute_params) ||
+                kernel->op <= GGML_OP_NONE || kernel->op >= GGML_OP_COUNT ||
+                !kernel->forward || !kernel->plan) {
+                std::fprintf(stderr, "CustomCPU: incompatible CPU kernel %s\n", filename);
+                return false;
+            }
+            if (kernels[kernel->op]) {
+                std::fprintf(stderr, "CustomCPU: skipping duplicate CPU kernel %s\n", filename);
+                return false;
+            }
+            kernels[kernel->op] = kernel;
+            load_features(handle, kernel->op, false);
+            ++count;
+            return true;
+        }
         auto init = symbol<decltype(&custom_op_init)>(handle, "custom_op_init");
         const auto * op = init ? init() : nullptr;
         if (!compatible(op) || op->op <= GGML_OP_NONE || op->op >= GGML_OP_COUNT ||
@@ -88,6 +121,7 @@ struct registry {
             return false;
         }
         ops[op->op] = op;
+        load_features(handle, op->op, true);
         ++count;
         return true;
     }
@@ -130,7 +164,7 @@ struct registry {
                 if (scheduling ? load_scheduler(handle, filename.c_str()) : load_operator(handle, filename.c_str())) {
                     // Callback pointers remain valid for the process lifetime.
                     handle.release();
-                    std::fprintf(stderr, "CustomCPU: loaded %s\n", filename.c_str());
+                    if (scheduling) std::fprintf(stderr, "CustomCPU: loaded %s\n", filename.c_str());
                 }
             }
         } catch (const std::exception & error) {
@@ -146,8 +180,10 @@ struct registry {
                 scan(dir / "schedulers", true);
             }
         }
-        if (!count) {
-            std::fprintf(stderr, "CustomCPU: no operators loaded, using native backends\n");
+        if (count) {
+            std::fprintf(stderr, "CustomCPU: loaded %zu operator modules\n", count);
+        } else {
+            std::fprintf(stderr, "CustomCPU: no operator plugins, using GGML CPU kernels\n");
         }
     }
 };
@@ -157,15 +193,42 @@ const registry & plugins() {
     return instance;
 }
 
+bool host_storage(const ggml_tensor * node) {
+    // CPU-specific packed buffers must be interpreted by their native kernels.
+    // The plugin ABI expects ordinary host tensor storage.
+    auto host = [](const ggml_tensor * t) {
+        const auto * base = t->view_src ? t->view_src : t;
+        return !base->buffer || ggml_backend_buffer_is_host(base->buffer);
+    };
+    if (!host(node)) return false;
+    for (auto * src : node->src) {
+        if (src && !host(src)) return false;
+    }
+    return true;
+}
 } // namespace
 
 bool has_operators() {
     return plugins().count > 0;
 }
 
+bool allows_native_rms_norm_mul() {
+    return plugins().native_rms_norm_mul;
+}
+
+bool range_op_is_infallible(ggml_op op) {
+    return plugins().infallible[op];
+}
+
 const custom_op * find_operator(const ggml_tensor * node) {
-    const auto * op = plugins().ops[node->op];
-    return op && op->supports(node) ? op : nullptr;
+    const auto & registry = plugins();
+    const auto * op = registry.ops[node->op];
+    return op && (registry.scheduler || host_storage(node)) && op->supports(node) ? op : nullptr;
+}
+
+const custom_cpu_kernel * find_cpu_kernel(const ggml_tensor * node) {
+    const auto * kernel = plugins().kernels[node->op];
+    return kernel && host_storage(node) ? kernel : nullptr;
 }
 
 const custom_scheduler * find_scheduler() {
