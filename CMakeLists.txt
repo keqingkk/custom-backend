@@ -33,7 +33,8 @@ endif()
 
 # Keep plugin paths independent of the generator's configuration subdirectory.
 set(output_dir "$<1:${CMAKE_BINARY_DIR}/bin>")
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/operators" "${CMAKE_BINARY_DIR}/bin/threadpools")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/operators" "${CMAKE_BINARY_DIR}/bin/threadpools"
+                    "${CMAKE_BINARY_DIR}/bin/fusions")
 add_library(backend_deps INTERFACE)
 target_link_libraries(backend_deps INTERFACE plugin_deps)
 if(MINGW)
@@ -42,7 +43,7 @@ if(MINGW)
 else()
     target_link_libraries(backend_deps INTERFACE "${GGML_LIBRARY}")
 endif()
-add_library(ggml-custom MODULE backend.cpp loader.cpp graph_executor.cpp)
+add_library(ggml-custom MODULE backend.cpp loader.cpp graph_executor.cpp fusion.cpp)
 target_link_libraries(ggml-custom PRIVATE backend_deps ${CMAKE_DL_LIBS})
 target_compile_definitions(ggml-custom PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD
     GGML_BACKEND_SHARED CUSTOM_OP_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
@@ -58,6 +59,22 @@ function(add_custom_operator name)
     target_compile_definitions(${name} PRIVATE CUSTOM_OP_BUILD)
     set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${output_dir}/operators")
 endfunction()
+
+function(add_custom_fusion name)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fusions/${name}.c")
+        add_library(${name} MODULE fusions/${name}.c)
+    else()
+        add_library(${name} MODULE fusions/${name}.cpp)
+    endif()
+    target_link_libraries(${name} PRIVATE plugin_deps)
+    target_compile_definitions(${name} PRIVATE CUSTOM_FUSION_BUILD)
+    set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${output_dir}/fusions")
+endfunction()
+
+set(CUSTOM_BACKEND_FUSIONS "" CACHE STRING "Local fusion sources in fusions/ (names without extensions)")
+foreach(name IN LISTS CUSTOM_BACKEND_FUSIONS)
+    add_custom_fusion("${name}")
+endforeach()
 
 # Keep local pools outside bin until the matching CPU bridge is installed.
 function(add_custom_threadpool name)
@@ -78,7 +95,7 @@ if(CUSTOM_BACKEND_THREADPOOL)
     add_custom_threadpool("${CUSTOM_BACKEND_THREADPOOL}")
 endif()
 
-option(CUSTOM_BACKEND_BUILD_EXAMPLES "Build the two plugin API examples" OFF)
+option(CUSTOM_BACKEND_BUILD_EXAMPLES "Build the ArgMax and RMSNorm operator examples" OFF)
 option(BUILD_TESTING "Build framework tests and their example plugins" OFF)
 if(CUSTOM_BACKEND_BUILD_EXAMPLES OR BUILD_TESTING)
     add_custom_operator(argmax)
@@ -101,6 +118,13 @@ if(BUILD_TESTING)
     target_link_libraries(failing-sqr PRIVATE plugin_deps Threads::Threads)
     target_compile_definitions(failing-sqr PRIVATE CUSTOM_OP_BUILD)
     set_target_properties(failing-sqr PROPERTIES PREFIX "")
+    foreach(probe IN ITEMS fusion-pair fusion-chain)
+        add_library(${probe} MODULE tests/fusion_probe.cpp)
+        target_link_libraries(${probe} PRIVATE plugin_deps)
+        target_compile_definitions(${probe} PRIVATE CUSTOM_FUSION_BUILD)
+        set_target_properties(${probe} PROPERTIES PREFIX "")
+    endforeach()
+    target_compile_definitions(fusion-chain PRIVATE TEST_FUSION_CHAIN)
     function(add_graph_check name pool)
         add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}"
             "-DTEST=$<TARGET_FILE:test-native-graph>" "-DLLAMA_BIN=${LLAMA_BUILD_DIR}/bin"
@@ -108,6 +132,7 @@ if(BUILD_TESTING)
             "-DARGMAX=$<TARGET_FILE:argmax>" "-DRMS_NORM=$<TARGET_FILE:rms_norm>"
             "-DTHREADPOOL=${pool}" "-DCONV_TRANSPOSE_1D=${TEST_CONV_TRANSPOSE_1D}"
             "-DMUL_MAT=${TEST_MUL_MAT}"
+            "-DPAIR=$<TARGET_FILE:fusion-pair>" "-DCHAIN=$<TARGET_FILE:fusion-chain>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_graph.cmake")
         set_tests_properties(${name} PROPERTIES TIMEOUT 60)
     endfunction()

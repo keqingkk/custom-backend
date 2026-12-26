@@ -4,9 +4,12 @@
 # Local llama.cpp checkout
 /llama.cpp/
 
-# Local plugin sources and binaries. Only the two API examples are tracked.
+# Local plugin sources and binaries. Track only the bundled source examples.
 /operators/*
 !/operators/argmax.cpp
 !/operators/rms_norm.cpp
 /schedulers/*
 /threadpools/*
+!/threadpools/standard.cpp
+/fusions/*
+!/fusions/norm_mul.cpp

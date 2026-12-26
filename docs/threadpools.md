@@ -18,7 +18,7 @@
 
 ## 执行路径
 
-1. [执行器](../graph_executor.cpp)保留可融合的原生节点，将其余命中插件的节点替换为私有数组中的 `GGML_OP_CUSTOM` 代理。CPU 内核插件的额外工作区按原内核规划。
+1. [执行器](../graph_executor.cpp)优先选择[自定义融合](fusions.md)，再保留符合条件的原生融合。命中插件的计算通过私有数组中的 `GGML_OP_CUSTOM` 代理执行。融合内核和 CPU 内核都由整个实际线程组进入，工作区在提交前规划。
 2. [CPU 适配层](../bridge/cpu_bridge.c)用 `ggml_graph_plan` 规划混合子图，准备每个实例独享的工作区、计数器和同步状态，不创建 GGML 后台线程。
 3. 插件调用的每个 `worker` 进入 `ggml_graph_compute_thread`。原生算子继续自行分块和领取任务。CPU 内核插件使用整组线程，范围插件按工作量和并行度限制使用部分线程。节点之间仍由 GGML 同步。
 4. 计算失败或宿主请求中止时，所有线程按 GGML 的同步规则退出。执行器保留范围插件的错误码，不重算已提交的子图。
@@ -27,9 +27,9 @@
 
 ## 构建与部署
 
-宿主适配层和各平台命令见[构建指南](build.md#启用线程池替换)。
+[standard.cpp](../threadpools/standard.cpp) 演示如何使用条件变量唤醒常驻线程。调用线程担任 0 号工作线程，其余线程按子图实际需要参与。宿主适配层和各平台命令见[构建指南](build.md#启用线程池替换)。
 
-1. 新建本地文件 `threadpools/my_pool.cpp` 或 `threadpools/my_pool.c`，配置 CustomCPU 时传入 `-DCUSTOM_BACKEND_THREADPOOL=my_pool`。该选项默认留空，仓库不分发线程池实现。
-2. 构建目标 `my_pool`，产物位于构建目录的 `threadpools/`。将需要的一个动态库放到后端入口同级的 `threadpools/` 并重启宿主。源码目录和运行时插件目录相互独立。
+1. 配置时传入 `-DCUSTOM_BACKEND_THREADPOOL=standard` 启用示例。接入自己的 `threadpools/my_pool.cpp` 或 `threadpools/my_pool.c` 时，将 `standard` 换成 `my_pool`。该选项默认留空。
+2. 构建对应的同名目标，产物位于构建目录的 `threadpools/`。将需要的一个动态库放到后端入口同级的 `threadpools/` 并重启宿主。源码目录和运行时插件目录相互独立。
 3. 加载器按文件名排序，使用首个通过校验的动态库。加载失败或接口不匹配时记录原因并跳过。无有效插件时使用 GGML 默认线程池。
 4. 首次计算时，`threadpool=plugin` 表示线程池实例创建成功，`threadpool=ggml-cpu` 表示使用原生实现。有效插件缺少兼容的 CPU 适配层、创建失败或执行失败时直接返回失败。移出插件并重启即可恢复默认线程池。

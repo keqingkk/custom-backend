@@ -38,7 +38,7 @@ cmake --build ../llama.cpp/build --target llama-cli ggml-cpu
 
 按[快速开始](../README.md#快速开始)编译 `ggml-custom` 并设置 `GGML_BACKEND_PATH`。使用其他目录时，在配置 CustomCPU 时通过 `-DGGML_DIR=路径` 指定含 `include/` 和 `src/` 的 GGML 源码目录，通过 `-DLLAMA_BUILD_DIR=路径` 指定 llama.cpp 构建目录。
 
-默认构建仅生成后端。需要编译两个接口示例时，建议使用单独的构建目录。
+默认构建仅生成后端。`CUSTOM_BACKEND_BUILD_EXAMPLES=ON` 启用 ArgMax 和 RMSNorm 两个单算子示例。融合和线程池示例可以分别通过 `CUSTOM_BACKEND_FUSIONS=norm_mul` 和 `CUSTOM_BACKEND_THREADPOOL=standard` 启用。建议使用独立的构建目录。
 
 ```sh
 cmake -S . -B build-examples -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUSTOM_BACKEND_BUILD_EXAMPLES=ON
@@ -47,13 +47,24 @@ cmake --build build-examples
 
 把 `GGML_BACKEND_PATH` 改为 `build-examples/bin/` 下的后端入口文件即可加载同目录下 `operators/` 中的示例。切回原入口文件即可恢复原部署。
 
+## 构建本地融合插件
+
+下面以仓库中的 [norm_mul.cpp](../fusions/norm_mul.cpp) 为例。按[融合插件协议](fusions.md)接入自己的实现时，将 `norm_mul` 换成 `fusions/` 下不带扩展名的 C 或 C++ 文件名。可用分号分隔多个名称，各自生成一个动态库。
+
+```sh
+cmake -S . -B build-fusion -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCUSTOM_BACKEND_FUSIONS=norm_mul"
+cmake --build build-fusion --target ggml-custom norm_mul
+```
+
+使用 `build-fusion/bin/` 下的后端入口，融合动态库位于其同级的 `fusions/`。默认不构建融合插件。使用 GGML 线程池时无需额外适配层。自定义线程池仍按下节准备宿主。
+
 ## 启用线程池替换
 
 使用默认线程池时跳过本节。自定义线程池需要重新构建 GGML CPU 动态库。下面的配置使用独立构建目录，保留已有的 llama.cpp 和 CustomCPU 部署。命令在 `custom-backend/` 下运行。
 
 [构建适配脚本](../bridge/enable.cmake)只在配置 llama.cpp 时使用。它将 CPU 目标原来的 `ggml-cpu.c` 标为仅供包含，再由 [cpu_bridge.c](../bridge/cpu_bridge.c) 包含该文件，以访问同一编译单元内的工作线程入口。上游源文件保持原样。仅支持动态加载的单一 CPU 目标。必须关闭 OpenMP，让算子内部的屏障使用 GGML 原子同步。
 
-以下命令假设已按[线程池插件协议](threadpools.md)提供本地源码 `threadpools/my_pool.cpp` 或 `threadpools/my_pool.c`。将 `my_pool` 换成自己的文件名（不含扩展名）。已有兼容的插件动态库时，省略 `-DCUSTOM_BACKEND_THREADPOOL=my_pool` 和构建目标 `my_pool`，直接将插件复制到 `build-pool/bin/threadpools/`。
+以下命令使用仓库中的 [standard.cpp](../threadpools/standard.cpp)。按[线程池插件协议](threadpools.md)接入自己的实现时，将 `standard` 换成 `threadpools/` 下的文件名（不含扩展名）。已有兼容的插件动态库时，省略 `-DCUSTOM_BACKEND_THREADPOOL=standard` 和构建目标 `standard`，直接将插件复制到 `build-pool/bin/threadpools/`。
 
 ### Windows 示例
 
@@ -69,9 +80,9 @@ cmake -S ../llama.cpp -B ../llama.cpp/build-pool -G Ninja -DCMAKE_BUILD_TYPE=Rel
 cmake --build ../llama.cpp/build-pool --target llama-cli ggml-cpu
 
 cmake -S . -B build-pool -G Ninja -DCMAKE_BUILD_TYPE=Release `
-    "-DLLAMA_BUILD_DIR:PATH=$PWD/../llama.cpp/build-pool" -DCUSTOM_BACKEND_THREADPOOL=my_pool
-cmake --build build-pool --target ggml-custom my_pool
-Copy-Item .\build-pool\threadpools\my_pool.dll .\build-pool\bin\threadpools\
+    "-DLLAMA_BUILD_DIR:PATH=$PWD/../llama.cpp/build-pool" -DCUSTOM_BACKEND_THREADPOOL=standard
+cmake --build build-pool --target ggml-custom standard
+Copy-Item .\build-pool\threadpools\standard.dll .\build-pool\bin\threadpools\
 $env:GGML_BACKEND_PATH = '.\build-pool\bin\ggml-custom.dll'
 ..\llama.cpp\build-pool\bin\llama-cli.exe --list-devices
 ```
@@ -86,9 +97,9 @@ cmake -S ../llama.cpp -B ../llama.cpp/build-pool -G Ninja -DCMAKE_BUILD_TYPE=Rel
 cmake --build ../llama.cpp/build-pool --target llama-cli ggml-cpu
 
 cmake -S . -B build-pool -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DLLAMA_BUILD_DIR=../llama.cpp/build-pool -DCUSTOM_BACKEND_THREADPOOL=my_pool
-cmake --build build-pool --target ggml-custom my_pool
-cp build-pool/threadpools/my_pool.so build-pool/bin/threadpools/
+    -DLLAMA_BUILD_DIR=../llama.cpp/build-pool -DCUSTOM_BACKEND_THREADPOOL=standard
+cmake --build build-pool --target ggml-custom standard
+cp build-pool/threadpools/standard.so build-pool/bin/threadpools/
 export GGML_BACKEND_PATH="$PWD/build-pool/bin/ggml-custom.so"
 ../llama.cpp/build-pool/bin/llama-cli --list-devices
 ```
@@ -97,7 +108,7 @@ export GGML_BACKEND_PATH="$PWD/build-pool/bin/ggml-custom.so"
 
 ## 框架回归检查
 
-开发框架时可显式开启 `BUILD_TESTING`。此选项同时构建接口示例和测试程序。若要运行 GGML 的算子检查，先在配置 llama.cpp 时启用 `-DLLAMA_BUILD_TESTS=ON` 并编译 `test-backend-ops`，然后再配置本项目。
+开发框架时可显式开启 `BUILD_TESTING`。此选项同时构建单算子示例、融合测试探针和测试程序。若要运行 GGML 的算子检查，先在配置 llama.cpp 时启用 `-DLLAMA_BUILD_TESTS=ON` 并编译 `test-backend-ops`，然后再配置本项目。
 
 ```sh
 cmake -S . -B build-check -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
@@ -110,3 +121,5 @@ ctest --test-dir build-check --output-on-failure
 另有两个可选的 CPU 内核插件路径。`TEST_CONV_TRANSPOSE_1D` 用于工作区复用检查。`TEST_MUL_MAT` 在同一子图中串联矩阵乘法内核插件、原生 SCALE 和 ARGMAX 范围插件，检查两次不同输入的输出和实际回调记录。
 
 仅 `BUILD_TESTING=ON` 时支持环境变量 `CUSTOM_CPU_TEST_TRACE=1`。每个成功提交的子图会在工作线程返回后打印计算节点数及插件记录，格式为 `节点下标:插件类别:算子:线程组大小`。范围插件记录实际参与人数，CPU 内核插件记录传入的线程组大小。
+
+融合回调记录为 `末节点下标:fusion:融合名称:线程组大小`。子图回归使用独立目录中的测试探针检查两节点和三节点匹配、原生融合回退、插件否决、对齐要求、输出和共享中间结果。探针写入测试标记，不可用于推理。

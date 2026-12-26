@@ -1,11 +1,13 @@
 #include "graph_executor.h"
 #include "bridge/cpu_bridge.h"
 #include "cpu_kernel_api.h"
+#include "fusion.h"
 #include "loader.h"
 #include "task_ranges.h"
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -25,13 +27,15 @@ struct graph_executor {
         ggml_tensor proxy;
         const custom_cpu_kernel * kernel;
         bool wait_for_errors = false;
-#ifdef CUSTOM_CPU_TESTING
+        fusion_match fusion{};
+        void * fusion_data = nullptr;
         int callback_team = 0;
-#endif
     };
 
     int threads = 0;
     bool native_rms_norm_mul = false;
+    bool custom_fusions = false;
+    bool trace_fusions = false;
     ggml_backend_t cpu = nullptr;
     const custom_threadpool * plugin = nullptr;
     void * workers = nullptr;
@@ -40,6 +44,7 @@ struct graph_executor {
     decltype(&ggml_threadpool_free) free_pool = nullptr;
 
     std::vector<ggml_tensor *> nodes;
+    ggml_tensor skipped{}; // read-only GGML_OP_NONE in the private node array
     std::vector<ggml_tensor *> kernel_nodes;
     ggml_backend_buffer_t scratch = nullptr;
     size_t work_size = 0;
@@ -68,6 +73,14 @@ bool should_abort(void * userdata) {
 void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
     auto & job = *static_cast<graph_executor::job *>(userdata);
     auto & ctx = *job.owner;
+    if (job.fusion.plugin) {
+        const ggml_compute_params params{
+            ith, nth, job.fusion.plan.work_size, job.fusion_data, ctx.pool, false,
+        };
+        job.fusion.plugin->forward(&params, &job.fusion.context);
+        if (ith == 0) job.callback_team = nth;
+        return;
+    }
     if (job.kernel) {
         // Even a single-task kernel sees the actual graph team, as in ggml-cpu.
         // Every worker must enter kernels that synchronize on the GGML pool.
@@ -105,28 +118,25 @@ void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
     }
 }
 
-// Leave both original tensors in place so ggml_cpu_try_fuse_ops can consume
-// them in one step. Match its eligibility checks before bypassing any plugin.
-bool can_fuse_rms_norm_mul(const graph_executor & ctx, const ggml_cgraph & graph, int i) {
-    if (!ctx.native_rms_norm_mul || !graph.use_counts || !graph.visited_hash_set.size ||
-        !ggml_can_fuse(&graph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL})) {
-        return false;
-    }
-    const auto * norm = graph.nodes[i];
-    const auto * mul = graph.nodes[i + 1];
-    const auto * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-    return norm->src[0]->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
-           mul->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
-           weight->ne[0] == norm->ne[0] && weight->nb[0] == sizeof(float) &&
-           ggml_backend_supports_op(ctx.cpu, norm) && ggml_backend_supports_op(ctx.cpu, mul);
-}
-
 ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     const custom_cpu_kernel * planner = nullptr;
+    size_t required = 0;
     for (int i = 0; i < graph.n_nodes; ++i) {
         auto * node = graph.nodes[i];
         if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_op_is_empty(node->op)) continue;
-        if (node->op == GGML_OP_RMS_NORM && can_fuse_rms_norm_mul(ctx, graph, i)) {
+        if (ctx.custom_fusions) {
+            auto match = match_fusion(graph, i, ctx.threads, ctx.trace_fusions);
+            if (match.plugin) {
+                i += match.context.node_count - 1;
+                auto * dst = match.context.dst;
+                ctx.jobs.push_back({i, ctx.threads, nullptr, {}, dst, &ctx, *dst, nullptr, false, match});
+                required = std::max(required, match.allocation_size());
+                continue;
+            }
+        }
+        if (ctx.native_rms_norm_mul && node->op == GGML_OP_RMS_NORM &&
+            can_fuse_native(graph, i, ctx.cpu, ctx.pool != nullptr)) {
+            if (ctx.trace_fusions) std::fprintf(stderr, "CustomCPU fusion [%d,%d) native RMS_NORM + MUL\n", i, i + 2);
             ++i;
             continue;
         }
@@ -155,6 +165,7 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     // CUSTOM nodes hide the original workspace requirements from GGML. Plan
     // the original kernels together and reuse one buffer across node barriers.
     int kernel_threads = 1;
+    ctx.work_size = 0;
     if (planner) {
         ggml_cgraph kernels = graph;
         kernels.nodes = ctx.kernel_nodes.data();
@@ -162,17 +173,18 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
         kernels.uid = 0;
         const auto plan = planner->plan(&kernels, ctx.threads, ctx.pool);
         kernel_threads = plan.n_threads;
-        if (plan.work_size && (!ctx.scratch || ggml_backend_buffer_get_size(ctx.scratch) < plan.work_size)) {
-            auto buffer = ggml_backend_alloc_buffer(ctx.cpu, plan.work_size);
-            if (!buffer) return GGML_STATUS_ALLOC_FAILED;
-            if (ctx.scratch) ggml_backend_buffer_free(ctx.scratch);
-            ctx.scratch = buffer;
-        }
-        // The allocation can outlive a larger graph. Kernels such as transposed
-        // convolution clear wsize bytes, so expose only this plan's workspace.
+        required = std::max(required, plan.work_size);
         ctx.work_size = plan.work_size;
-        ctx.work_data = plan.work_size ? ggml_backend_buffer_get_base(ctx.scratch) : nullptr;
     }
+    // The team joins at node boundaries. Share storage, but expose only the
+    // size of the current plan, even after a larger graph or another fusion.
+    if (required && (!ctx.scratch || ggml_backend_buffer_get_size(ctx.scratch) < required)) {
+        auto buffer = ggml_backend_alloc_buffer(ctx.cpu, required);
+        if (!buffer) return GGML_STATUS_ALLOC_FAILED;
+        if (ctx.scratch) ggml_backend_buffer_free(ctx.scratch);
+        ctx.scratch = buffer;
+    }
+    ctx.work_data = ctx.work_size ? ggml_backend_buffer_get_base(ctx.scratch) : nullptr;
 
     // Only replace entries in a private node array. Downstream src pointers,
     // original op_params, storage, views and GGML's use counts remain intact.
@@ -182,7 +194,17 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     // No more vector growth once userdata addresses are published.
     for (auto & job : ctx.jobs) {
         graph.nodes[job.index] = &job.proxy;
-        if (!job.kernel && !job.info.total_work) {
+        if (job.fusion.plugin) {
+            const int first = job.index + 1 - job.fusion.context.node_count;
+            std::fill(graph.nodes + first, graph.nodes + job.index, &ctx.skipped);
+            const auto & plan = job.fusion.plan;
+            if (plan.work_size) {
+                size_t space = ggml_backend_buffer_get_size(ctx.scratch);
+                void * base = ggml_backend_buffer_get_base(ctx.scratch);
+                job.fusion_data = std::align(plan.alignment, plan.work_size, base, space);
+                if (!job.fusion_data) return GGML_STATUS_ALLOC_FAILED;
+            }
+        } else if (!job.kernel && !job.info.total_work) {
             job.proxy.op = GGML_OP_NONE;
             continue;
         }
@@ -201,7 +223,11 @@ graph_executor * executor_create(int n_threads) {
     ctx->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!ctx->cpu) return nullptr;
     const char * disable = std::getenv("GGML_CPU_DISABLE_FUSION");
-    ctx->native_rms_norm_mul = allows_native_rms_norm_mul() && (!disable || std::atoi(disable) != 1);
+    ctx->native_rms_norm_mul = !disable || std::atoi(disable) != 1;
+    const char * disable_custom = std::getenv("CUSTOM_CPU_DISABLE_FUSION");
+    ctx->custom_fusions = has_fusions() && (!disable_custom || std::atoi(disable_custom) != 1);
+    const char * trace = std::getenv("CUSTOM_CPU_FUSION_TRACE");
+    ctx->trace_fusions = trace && std::atoi(trace) == 1;
 
     const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->cpu));
     auto proc = [reg](const char * name) { return ggml_backend_reg_get_proc_address(reg, name); };
@@ -242,6 +268,10 @@ graph_executor * executor_create(int n_threads) {
         attach(ctx->cpu, ctx->pool);
     }
 
+    if (!ctx->pool && ctx->custom_fusions) {
+        std::fprintf(stderr, "CustomCPU: no GGML pool handle, skipping custom fusions\n");
+        ctx->custom_fusions = false;
+    }
     std::fprintf(stderr, "CustomCPU: threadpool=ggml-cpu capacity=%d\n", n_threads);
     return ctx.release();
 }
@@ -270,6 +300,14 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
     } catch (const std::bad_alloc &) {
         status = GGML_STATUS_ALLOC_FAILED;
     }
+    if (ctx->trace_fusions) {
+        for (const auto & job : ctx->jobs) {
+            if (job.fusion.plugin && job.callback_team) {
+                std::fprintf(stderr, "CustomCPU fusion %s at %d executed team=%d\n",
+                             job.fusion.plugin->name, job.index, job.callback_team);
+            }
+        }
+    }
 #ifdef CUSTOM_CPU_TESTING
     // Read worker zero's observations only after the whole team has joined.
     // A loaded DLL or a prepared proxy alone does not prove execution.
@@ -282,6 +320,10 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
         std::fprintf(stderr, "CustomCPU trace pool=%s nodes=%d", ctx->bridge ? "plugin" : "ggml", nodes);
         for (const auto & job : ctx->jobs) {
             if (!job.callback_team) continue;
+            if (job.fusion.plugin) {
+                std::fprintf(stderr, " %d:fusion:%s:%d", job.index, job.fusion.plugin->name, job.callback_team);
+                continue;
+            }
             if (job.kernel) ++kernels;
             else ++ranges;
             std::fprintf(stderr, " %d:%s:%s:%d", job.index, job.kernel ? "kernel" : "range",

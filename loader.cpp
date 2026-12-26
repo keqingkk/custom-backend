@@ -1,6 +1,7 @@
 #include "loader.h"
 #include "bridge/cpu_bridge.h"
 #include "cpu_kernel_api.h"
+#include "fusion.h"
 #include "operator_features.h"
 
 #include <algorithm>
@@ -73,22 +74,52 @@ bool compatible(const T * api) {
            api->tensor_size == sizeof(ggml_tensor);
 }
 
+struct op_features {
+    uint32_t flags = 0;
+    custom_op_allow_fusion_fn allow = nullptr;
+
+    bool permits(const custom_fusion * fusion) const {
+        if (!fusion) return (flags & CUSTOM_OP_NATIVE_RMS_NORM_MUL) != 0;
+        return allow ? allow(fusion) : (flags & CUSTOM_OP_ALLOW_CUSTOM_FUSION) != 0;
+    }
+};
+
+enum class module_kind { op, pool, fusion };
+
 struct registry {
     std::array<const custom_op *, GGML_OP_COUNT> ops{};
     std::array<const custom_cpu_kernel *, GGML_OP_COUNT> kernels{};
-    std::array<bool, GGML_OP_COUNT> infallible{};
-    bool native_rms_norm_mul = true;
+    std::array<op_features, GGML_OP_COUNT> range_features{};
+    std::array<op_features, GGML_OP_COUNT> kernel_features{};
+    std::array<std::vector<const custom_fusion *>, GGML_OP_COUNT> fusions;
+    size_t fusion_count = 0;
     const custom_threadpool * threadpool = nullptr;
     size_t count = 0;
 
-    void load_features(const module_ptr & handle, ggml_op op, bool range) {
+    op_features load_features(const module_ptr & handle) {
         const auto get = symbol<custom_op_features_fn>(handle, "custom_op_features");
-        const uint32_t flags = get ? get() : 0;
-        if (range) infallible[op] = (flags & CUSTOM_OP_INFALLIBLE) != 0;
-        // A single replacement that needs its own callback vetoes fusion.
-        if (op == GGML_OP_RMS_NORM || op == GGML_OP_MUL) {
-            native_rms_norm_mul &= (flags & CUSTOM_OP_NATIVE_RMS_NORM_MUL) != 0;
+        return {get ? get() : 0u, symbol<custom_op_allow_fusion_fn>(handle, "custom_op_allow_fusion")};
+    }
+
+    bool load_fusion(const module_ptr & handle, const char * filename) {
+        auto init = symbol<decltype(&custom_fusion_init)>(handle, "custom_fusion_init");
+        const auto * api = init ? init() : nullptr;
+        if (!valid_fusion(api)) {
+            std::fprintf(stderr, "CustomCPU: incompatible fusion %s\n", filename);
+            return false;
         }
+        auto & entries = fusions[api->pattern[0]];
+        for (const auto * entry : entries) {
+            if (entry->pattern_size == api->pattern_size &&
+                std::equal(api->pattern, api->pattern + api->pattern_size, entry->pattern)) {
+                std::fprintf(stderr, "CustomCPU: skipping duplicate fusion pattern %s\n", filename);
+                return false;
+            }
+        }
+        entries.push_back(api);
+        ++fusion_count;
+        std::fprintf(stderr, "CustomCPU: loaded fusion %s (%s)\n", api->name, filename);
+        return true;
     }
 
     bool load_operator(const module_ptr & handle, const char * filename) {
@@ -105,8 +136,8 @@ struct registry {
                 std::fprintf(stderr, "CustomCPU: skipping duplicate CPU kernel %s\n", filename);
                 return false;
             }
+            kernel_features[kernel->op] = load_features(handle);
             kernels[kernel->op] = kernel;
-            load_features(handle, kernel->op, false);
             ++count;
             return true;
         }
@@ -121,8 +152,8 @@ struct registry {
             std::fprintf(stderr, "CustomCPU: skipping duplicate operator %s\n", filename);
             return false;
         }
+        range_features[op->op] = load_features(handle);
         ops[op->op] = op;
-        load_features(handle, op->op, true);
         ++count;
         return true;
     }
@@ -140,7 +171,7 @@ struct registry {
         return true;
     }
 
-    void scan(const fs::path & dir, bool is_pool) {
+    void scan(const fs::path & dir, module_kind kind) {
         try {
             if (!fs::is_directory(dir)) {
                 return;
@@ -155,7 +186,7 @@ struct registry {
             std::sort(paths.begin(), paths.end());
             for (const auto & path : paths) {
                 const auto filename = path.filename().u8string();
-                if (is_pool && threadpool) {
+                if (kind == module_kind::pool && threadpool) {
                     std::fprintf(stderr, "CustomCPU: skipping extra threadpool %s\n", filename.c_str());
                     continue;
                 }
@@ -164,10 +195,16 @@ struct registry {
                     std::fprintf(stderr, "CustomCPU: cannot load %s\n", filename.c_str());
                     continue;
                 }
-                if (is_pool ? load_threadpool(handle, filename.c_str()) : load_operator(handle, filename.c_str())) {
+                bool loaded = false;
+                switch (kind) {
+                    case module_kind::op:     loaded = load_operator(handle, filename.c_str()); break;
+                    case module_kind::pool:   loaded = load_threadpool(handle, filename.c_str()); break;
+                    case module_kind::fusion: loaded = load_fusion(handle, filename.c_str()); break;
+                }
+                if (loaded) {
                     // Callback pointers remain valid for the process lifetime.
                     handle.release();
-                    if (is_pool) std::fprintf(stderr, "CustomCPU: loaded %s\n", filename.c_str());
+                    if (kind == module_kind::pool) std::fprintf(stderr, "CustomCPU: loaded %s\n", filename.c_str());
                 }
             }
         } catch (const std::exception & error) {
@@ -178,13 +215,14 @@ struct registry {
     registry() {
         const auto dir = module_directory();
         if (!dir.empty()) {
-            scan(dir / "operators", false);
-            scan(dir / "threadpools", true);
+            scan(dir / "operators", module_kind::op);
+            scan(dir / "threadpools", module_kind::pool);
+            scan(dir / "fusions", module_kind::fusion);
         }
         if (count) {
             std::fprintf(stderr, "CustomCPU: loaded %zu operator modules\n", count);
         } else {
-            std::fprintf(stderr, "CustomCPU: no operator plugins, using GGML CPU kernels\n");
+            std::fprintf(stderr, "CustomCPU: no single-operator plugins\n");
         }
     }
 };
@@ -193,6 +231,8 @@ const registry & plugins() {
     static const registry instance;
     return instance;
 }
+
+} // namespace
 
 bool host_storage(const ggml_tensor * node) {
     // CPU-specific packed buffers must be interpreted by their native kernels.
@@ -207,14 +247,25 @@ bool host_storage(const ggml_tensor * node) {
     }
     return true;
 }
-} // namespace
 
-bool allows_native_rms_norm_mul() {
-    return plugins().native_rms_norm_mul;
+const std::vector<const custom_fusion *> & fusion_candidates(ggml_op first) {
+    return plugins().fusions[first];
+}
+
+bool has_fusions() {
+    return plugins().fusion_count != 0;
+}
+
+bool allows_fusion(const ggml_tensor * node, bool has_pool, const custom_fusion * fusion) {
+    // Use the same selection as ordinary execution. An unrelated installed
+    // implementation must not veto a matching implementation's decision.
+    if (find_operator(node)) return plugins().range_features[node->op].permits(fusion);
+    if (has_pool && find_cpu_kernel(node)) return plugins().kernel_features[node->op].permits(fusion);
+    return true;
 }
 
 bool range_op_is_infallible(ggml_op op) {
-    return plugins().infallible[op];
+    return (plugins().range_features[op].flags & CUSTOM_OP_INFALLIBLE) != 0;
 }
 
 const custom_op * find_operator(const ggml_tensor * node) {

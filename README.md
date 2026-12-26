@@ -1,30 +1,26 @@
 # CustomCPU
 
-CustomCPU 是面向 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的 GGML CPU 插件框架。通过动态库可以独立替换算子和线程池，也可以让自己的线程池运行原生算子与插件算子组成的混合子图。默认只构建后端，仓库提供 ArgMax 和 RMSNorm 两个算子接口示例。
+CustomCPU 是面向 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的 GGML CPU 插件框架。开发者可以通过动态库替换单个算子、融合连续算子，或接入自己的线程池。三类插件可独立使用，也可组合部署。
 
-## 工作方式
+## 插件与示例
 
-GGML 负责将计算图划分给各个后端。CustomCPU 对收到的每个子图只提交一次。原生算子、范围插件和 CPU 内核插件可以在同一子图里执行，共享实际工作线程组。没有算子插件时也能单独替换线程池。
-
-| 线程池 | 子图如何执行 | 宿主要求 |
-| --- | --- | --- |
-| GGML 默认线程池 | 内部 CPU 后端执行混合子图 | 普通动态 GGML CPU 后端，可启用 OpenMP |
-| 线程池插件 | 插件按子图启动工作线程组，每条线程进入 GGML 原生子图执行函数 | [构建带适配层的 CPU 后端](docs/build.md#启用线程池替换)，关闭 OpenMP |
-
-两条路径使用相同的算子匹配、融合、工作区和中止规则。线程池插件管理线程生命周期和唤醒方式。原生算子保留自己的分块、同步和任务领取逻辑。
-
-**从旧版迁移**　原有的 `schedulers/` 目录和逐算子 `dispatch` 接口已停用。请按[线程池插件协议](docs/threadpools.md)实现 `create`、`run_team` 和 `destroy`。仅使用算子插件时，保持 `threadpools/` 为空即可。
+| 插件类型 | 示例源码 | 示例功能 | 接口文档 |
+| --- | --- | --- | --- |
+| 单算子 | [argmax.cpp](operators/argmax.cpp) | 按行查找最大值下标，限制并行度 | [算子协议](docs/operators.md) |
+| 单算子 | [rms_norm.cpp](operators/rms_norm.cpp) | 多线程处理 F32 和 BF16 输入，声明融合授权 | [算子协议](docs/operators.md) |
+| 算子融合 | [norm_mul.cpp](fusions/norm_mul.cpp) | 将连续 F32 矩阵的 RMSNorm 与逐列权重乘法合并计算 | [融合协议](docs/fusions.md) |
+| 线程池 | [standard.cpp](threadpools/standard.cpp) | 让调用线程参与计算，在子图之间复用工作线程 | [线程池协议](docs/threadpools.md) |
 
 ## 快速开始
 
-将 `custom-backend` 与 `llama.cpp` 放在同一目录下。先按[构建指南](docs/build.md)准备支持动态加载的 llama.cpp 和 GGML CPU 后端。以下命令在 `custom-backend` 目录执行。
+将 `custom-backend/` 与 `llama.cpp/` 放在同一目录下。按[构建指南](docs/build.md)准备启用了动态后端加载的 llama.cpp。以下命令均在 `custom-backend/` 下执行，默认只构建后端。
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target ggml-custom
 ```
 
-将 `GGML_BACKEND_PATH` 指向后端入口文件。下面的命令会列出设备，出现 `CustomCPU` 表示后端已加载。
+设置 `GGML_BACKEND_PATH` 指向后端入口。设备列表中出现 `CustomCPU` 表示后端已加载。
 
 **Windows · PowerShell**
 
@@ -40,15 +36,39 @@ export GGML_BACKEND_PATH="$PWD/build/bin/ggml-custom.so"
 ../llama.cpp/build/bin/llama-cli --list-devices
 ```
 
-## 接入插件
+## 构建与部署示例
 
-后端从入口文件所在的目录查找插件。移动入口文件时，请一并保留所需的子目录。
+使用下列命令在独立目录构建四个示例。算子和融合插件会直接生成在后端入口旁的对应子目录。线程池示例先生成在 `build-examples/threadpools/`，需要时再复制到 `build-examples/bin/threadpools/`。
 
-| 相对目录 | 用途 | 开发文档 |
-| --- | --- | --- |
-| `operators/` | 放置范围插件或依赖 GGML 线程组的 CPU 内核插件 | [算子插件协议](docs/operators.md) |
-| `threadpools/` | 放置线程池插件，使用 GGML 默认线程池时保持为空 | [线程池插件协议](docs/threadpools.md) |
+```sh
+cmake -S . -B build-examples -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUSTOM_BACKEND_BUILD_EXAMPLES=ON -DCUSTOM_BACKEND_FUSIONS=norm_mul -DCUSTOM_BACKEND_THREADPOOL=standard
+cmake --build build-examples
+```
 
-只放入可信且与宿主 GGML 版本兼容的动态库。插件在进程首次初始化时加载，更换后需重启进程。重新构建后端会保留目录中已有的插件。
+**启用线程池插件前**，请按[线程池构建指南](docs/build.md#启用线程池替换)使用带适配层的 GGML CPU 后端，并关闭 OpenMP。仅使用单算子或融合插件时，可使用普通动态 CPU 后端，保持运行时的 `threadpools/` 为空。
 
-首次计算时，日志中的 `threadpool=ggml-cpu` 和 `threadpool=plugin` 分别表示使用 GGML 线程池和插件线程池。选中线程池插件后，如果缺少兼容的 CPU 适配层或创建线程池失败，后端会报告错误。要验证算子回调是否执行，见[框架回归检查](docs/build.md#框架回归检查)。
+全部部署后，将 `GGML_BACKEND_PATH` 改为下列目录中的后端入口。Linux 下的动态库扩展名为 `.so`。
+
+```text
+build-examples/bin/
+├── ggml-custom.dll
+├── operators/
+│   ├── argmax.dll
+│   └── rms_norm.dll
+├── fusions/
+│   └── norm_mul.dll
+└── threadpools/
+    └── standard.dll
+```
+
+加载器以入口文件所在目录为基准查找插件。只部署可信且与宿主 GGML 版本兼容的动态库。更换插件后重启宿主，重新构建后端会保留已部署的插件。
+
+## 执行与验证
+
+GGML 负责划分计算图。CustomCPU 对每个非空子图只提交一次，原生节点和插件节点共用工作线程组。执行器在每个起点先尝试自定义融合，再检查原生 `RMS_NORM + MUL` 融合，最后选择单算子插件或原生实现。替代单算子插件前需要得到该插件的授权。
+
+- **线程池**　首次计算时，`threadpool=ggml-cpu` 表示使用默认线程池，`threadpool=plugin` 表示已创建插件线程池。
+- **算子融合**　启动前设置 `CUSTOM_CPU_FUSION_TRACE=1`，可查看匹配结果和拒绝原因。`executed` 表示融合回调实际执行。
+- **回归检查**　按[验证指南](docs/build.md#框架回归检查)检查单算子命中、混合子图、融合回退和中止行为。
+
+旧版 `schedulers/` 目录与逐节点 `dispatch` 接口已停用。已有实现请迁移至[线程池协议](docs/threadpools.md)的 `create / run_team / destroy` 接口。

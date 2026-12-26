@@ -111,6 +111,58 @@ void check_workspace_reuse(ggml_backend_t backend) {
     scratch = nullptr;
 }
 
+void check_fusion_plugin(ggml_backend_t backend, ggml_backend_set_abort_callback_t set_abort,
+                         const char * mode, const char * tag) {
+    const bool chain = std::strcmp(mode, "fusion-chain") == 0;
+    const bool veto = std::strcmp(tag, "veto") == 0;
+    const bool output = std::strcmp(tag, "output") == 0;
+    const bool shared = std::strcmp(tag, "shared") == 0;
+    const bool hit = std::strcmp(mode, "fusion-off") != 0 && std::strcmp(tag, "accept") == 0;
+    ggml_context_ptr ctx(ggml_init({65536, nullptr, false}));
+    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 8);
+    auto * w = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+    for (int i = 0; i < 32; ++i) ggml_get_data_f32(x)[i] = 1.f;
+    for (int i = 0; i < 4; ++i) ggml_get_data_f32(w)[i] = 3.f;
+    auto * input = chain ? ggml_sqr(ctx.get(), x) : x;
+    if (veto) ggml_set_name(input, "fail");
+    auto * norm = ggml_rms_norm(ctx.get(), input, 1e-5f);
+    auto * mul = ggml_set_name(ggml_mul(ctx.get(), norm, w), tag);
+    auto * y = ggml_scale(ctx.get(), mul, 2.f);
+    if (output) ggml_set_output(norm);
+    ggml_build_forward_expand(graph, y);
+    if (shared) ggml_build_forward_expand(graph, ggml_scale(ctx.get(), norm, 3.f));
+    ggml_get_data_f32(y)[0] = -99.f;
+    int steps = 0;
+    set_abort(backend, [](void * p) { ++*static_cast<int *>(p); return false; }, &steps);
+    submissions = 0;
+    auto status = ggml_backend_graph_compute(backend, graph);
+    set_abort(backend, nullptr, nullptr);
+    check_submission();
+    GGML_ASSERT(ggml_graph_node(graph, chain ? 1 : 0) == norm && norm->op == GGML_OP_RMS_NORM);
+    GGML_ASSERT(mul->op == GGML_OP_MUL && mul->src[0] == norm && y->src[0] == mul);
+    if (veto) {
+        GGML_ASSERT(status == GGML_STATUS_FAILED && ggml_get_data_f32(y)[0] == -99.f);
+        return;
+    }
+    GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+    if (hit) {
+        GGML_ASSERT(steps == 2);
+        const int length = chain ? 3 : 2;
+        if (!external_pool) {
+            for (int j = 0; j < length - 1; ++j) GGML_ASSERT(submitted[j] == GGML_OP_NONE);
+            GGML_ASSERT(submitted[length - 1] == GGML_OP_CUSTOM);
+        }
+        for (int j = 0; j < 32; ++j) {
+            GGML_ASSERT(ggml_get_data_f32(y)[j] == 2.f * (100 * length + j % 4));
+        }
+    } else {
+        // Declines must retain native fusion when legal, or execute separate nodes.
+        GGML_ASSERT(steps == ggml_graph_n_nodes(graph) - int(!shared && !output));
+        GGML_ASSERT(std::fabs(ggml_get_data_f32(y)[0] - 6.f / std::sqrt(1.f + 1e-5f)) < 1e-5f);
+    }
+}
+
 enum class norm_case { regular, intermediate_output, shared, scalar_weight };
 
 void check_fusion(ggml_backend_t backend, ggml_backend_set_abort_callback_t set_abort,
@@ -174,6 +226,16 @@ int main(int argc, char ** argv) {
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback"));
     GGML_ASSERT(set_threads && set_abort);
     set_threads(custom.get(), 4);
+    if (std::strncmp(argv[2], "fusion-", 7) == 0) {
+        for (auto tag : {"accept", "decline", "no-plan", "bad-align", "output", "shared"}) {
+            check_fusion_plugin(custom.get(), set_abort, argv[2], tag);
+        }
+        if (std::strcmp(argv[2], "fusion-chain") == 0) {
+            check_fusion_plugin(custom.get(), set_abort, argv[2], "veto");
+        }
+        dev->iface.init_backend = cpu_init;
+        return 0;
+    }
     if (std::strcmp(argv[2], "workspace") == 0) {
         check_workspace_reuse(custom.get());
         dev->iface.init_backend = cpu_init;

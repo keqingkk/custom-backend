@@ -35,7 +35,8 @@
 
 两类插件都可以导出 `extern "C" CUSTOM_FEATURE_EXPORT uint32_t custom_op_features()`，返回 [operator_features.h](../operator_features.h) 中标志的按位或。省略时所有标志默认为零。
 
-- `CUSTOM_OP_NATIVE_RMS_NORM_MUL` 允许 GGML 的 F32 融合内核替代本插件。涉及两个枚举的已注册实现全部同意且满足融合条件时，两个节点都会保留原生实现。依赖回调副作用的插件应保留默认设置。
+- `CUSTOM_OP_NATIVE_RMS_NORM_MUL` 允许 GGML 的 F32 融合内核替代本插件。授权按当前节点实际命中的实现判断，未命中的插件不再阻止融合。
+- `CUSTOM_OP_ALLOW_CUSTOM_FUSION` 允许[自定义融合内核](fusions.md)替代本插件。也可导出 `extern "C" CUSTOM_FEATURE_EXPORT bool custom_op_allow_fusion(const custom_fusion * fusion)` 逐条判断，返回值覆盖此标志。两种授权相互独立。旧插件未声明新权限时，仍可独立执行。依赖回调副作用的插件应保留默认设置。
 - `CUSTOM_OP_INFALLIBLE` 仅适用于范围插件。只有在 `supports` 通过后所有线程的 `compute` 都保证成功时才可声明。后端将省略额外的错误汇总，错误声明可能导致后续节点提前执行。
 
 ## 构建与部署

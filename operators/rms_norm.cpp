@@ -79,7 +79,7 @@ static ggml_status compute_rms_norm(ggml_tensor * dst, const task_context * task
 }
 
 extern "C" CUSTOM_FEATURE_EXPORT uint32_t custom_op_features() {
-    return CUSTOM_OP_INFALLIBLE | CUSTOM_OP_NATIVE_RMS_NORM_MUL;
+    return CUSTOM_OP_INFALLIBLE | CUSTOM_OP_NATIVE_RMS_NORM_MUL | CUSTOM_OP_ALLOW_CUSTOM_FUSION;
 }
 
 extern "C" const custom_op * custom_op_init() {

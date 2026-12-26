@@ -1,0 +1,44 @@
+#include "fusion_api.h"
+
+#include <cmath>
+#include <cstring>
+
+// RMS_NORM + MUL example: contiguous F32 matrices with a per-column scale vector.
+static bool supports(const fusion_context * ctx) {
+    const auto * norm = ctx->nodes[0];
+    const auto * x = norm->src[0];
+    const auto * w = ctx->dst->src[1];
+    return ctx->dst->src[0] == norm && x && w &&
+           x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+           norm->type == GGML_TYPE_F32 && ctx->dst->type == GGML_TYPE_F32 &&
+           ggml_is_matrix(x) && ggml_is_vector(w) && w->ne[0] == x->ne[0] &&
+           ggml_are_same_shape(x, ctx->dst) && ggml_is_contiguous(x) &&
+           ggml_is_contiguous(w) && ggml_is_contiguous(ctx->dst);
+}
+
+static void compute(const ggml_compute_params * p, const fusion_context * ctx) {
+    const auto * norm = ctx->nodes[0];
+    const auto * x = static_cast<const float *>(norm->src[0]->data);
+    const auto * w = static_cast<const float *>(ctx->dst->src[1]->data);
+    auto * y = static_cast<float *>(ctx->dst->data);
+    const int64_t width = ctx->dst->ne[0];
+    float eps;
+    std::memcpy(&eps, norm->op_params, sizeof(eps));
+    for (int64_t row = p->ith; row < ctx->dst->ne[1]; row += p->nth) {
+        const int64_t off = row * width;
+        double sum = 0;
+        for (int64_t j = 0; j < width; ++j) sum += x[off+j] * x[off+j];
+        const float scale = 1.f / std::sqrt(float(sum / width) + eps);
+        for (int64_t j = 0; j < width; ++j) y[off+j] = x[off+j] * scale * w[j];
+    }
+}
+
+extern "C" const custom_fusion * custom_fusion_init() {
+    static const ggml_op pattern[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
+    static const custom_fusion api = {
+        CUSTOM_FUSION_ABI_VERSION, sizeof(custom_fusion), GGML_BACKEND_API_VERSION,
+        sizeof(ggml_tensor), sizeof(ggml_compute_params), "norm_mul",
+        pattern, 2, 0, supports, nullptr, compute
+    };
+    return &api;
+}
