@@ -1,4 +1,5 @@
 #include "loader.h"
+#include "bridge/cpu_bridge.h"
 #include "cpu_kernel_api.h"
 #include "operator_features.h"
 
@@ -77,7 +78,7 @@ struct registry {
     std::array<const custom_cpu_kernel *, GGML_OP_COUNT> kernels{};
     std::array<bool, GGML_OP_COUNT> infallible{};
     bool native_rms_norm_mul = true;
-    const custom_scheduler * scheduler = nullptr;
+    const custom_threadpool * threadpool = nullptr;
     size_t count = 0;
 
     void load_features(const module_ptr & handle, ggml_op op, bool range) {
@@ -126,18 +127,20 @@ struct registry {
         return true;
     }
 
-    bool load_scheduler(const module_ptr & handle, const char * filename) {
-        auto init = symbol<decltype(&custom_scheduler_init)>(handle, "custom_scheduler_init");
+    bool load_threadpool(const module_ptr & handle, const char * filename) {
+        auto init = symbol<decltype(&custom_threadpool_init)>(handle, "custom_threadpool_init");
         const auto * api = init ? init() : nullptr;
-        if (!compatible(api) || !api->init || !api->dispatch || !api->destroy) {
-            std::fprintf(stderr, "CustomCPU: incompatible scheduler %s\n", filename);
+        if (!api || api->abi_version != CUSTOM_THREADPOOL_ABI_VERSION ||
+            api->struct_size < sizeof(custom_threadpool) ||
+            !api->create || !api->run_team || !api->destroy) {
+            std::fprintf(stderr, "CustomCPU: incompatible threadpool %s\n", filename);
             return false;
         }
-        scheduler = api;
+        threadpool = api;
         return true;
     }
 
-    void scan(const fs::path & dir, bool scheduling) {
+    void scan(const fs::path & dir, bool is_pool) {
         try {
             if (!fs::is_directory(dir)) {
                 return;
@@ -152,8 +155,8 @@ struct registry {
             std::sort(paths.begin(), paths.end());
             for (const auto & path : paths) {
                 const auto filename = path.filename().u8string();
-                if (scheduling && scheduler) {
-                    std::fprintf(stderr, "CustomCPU: skipping extra scheduler %s\n", filename.c_str());
+                if (is_pool && threadpool) {
+                    std::fprintf(stderr, "CustomCPU: skipping extra threadpool %s\n", filename.c_str());
                     continue;
                 }
                 auto handle = open_module(path);
@@ -161,10 +164,10 @@ struct registry {
                     std::fprintf(stderr, "CustomCPU: cannot load %s\n", filename.c_str());
                     continue;
                 }
-                if (scheduling ? load_scheduler(handle, filename.c_str()) : load_operator(handle, filename.c_str())) {
+                if (is_pool ? load_threadpool(handle, filename.c_str()) : load_operator(handle, filename.c_str())) {
                     // Callback pointers remain valid for the process lifetime.
                     handle.release();
-                    if (scheduling) std::fprintf(stderr, "CustomCPU: loaded %s\n", filename.c_str());
+                    if (is_pool) std::fprintf(stderr, "CustomCPU: loaded %s\n", filename.c_str());
                 }
             }
         } catch (const std::exception & error) {
@@ -176,9 +179,7 @@ struct registry {
         const auto dir = module_directory();
         if (!dir.empty()) {
             scan(dir / "operators", false);
-            if (count) {
-                scan(dir / "schedulers", true);
-            }
+            scan(dir / "threadpools", true);
         }
         if (count) {
             std::fprintf(stderr, "CustomCPU: loaded %zu operator modules\n", count);
@@ -208,10 +209,6 @@ bool host_storage(const ggml_tensor * node) {
 }
 } // namespace
 
-bool has_operators() {
-    return plugins().count > 0;
-}
-
 bool allows_native_rms_norm_mul() {
     return plugins().native_rms_norm_mul;
 }
@@ -223,7 +220,7 @@ bool range_op_is_infallible(ggml_op op) {
 const custom_op * find_operator(const ggml_tensor * node) {
     const auto & registry = plugins();
     const auto * op = registry.ops[node->op];
-    return op && (registry.scheduler || host_storage(node)) && op->supports(node) ? op : nullptr;
+    return op && host_storage(node) && op->supports(node) ? op : nullptr;
 }
 
 const custom_cpu_kernel * find_cpu_kernel(const ggml_tensor * node) {
@@ -231,6 +228,28 @@ const custom_cpu_kernel * find_cpu_kernel(const ggml_tensor * node) {
     return kernel && host_storage(node) ? kernel : nullptr;
 }
 
-const custom_scheduler * find_scheduler() {
-    return plugins().scheduler;
+const custom_threadpool * find_threadpool() {
+    return plugins().threadpool;
+}
+
+// Resolve against the actual CPU module, even when the host uses a custom path.
+// The CPU registry keeps that module alive for as long as its backend is in use.
+const custom_cpu_bridge * find_cpu_bridge(ggml_backend_reg_t cpu) {
+    auto * anchor = ggml_backend_reg_get_proc_address(cpu, "ggml_threadpool_new");
+    if (!anchor) return nullptr;
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(anchor), &module)) return nullptr;
+    auto get = reinterpret_cast<custom_bridge_query>(GetProcAddress(module, CUSTOM_BRIDGE_SYMBOL));
+#else
+    Dl_info info{};
+    if (!dladdr(anchor, &info) || !info.dli_fname) return nullptr;
+    module_ptr module(dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL), dlclose);
+    if (!module) return nullptr;
+    auto get = symbol<custom_bridge_query>(module, CUSTOM_BRIDGE_SYMBOL);
+#endif
+    return get ? get(GGML_BACKEND_API_VERSION, sizeof(ggml_tensor),
+                     sizeof(ggml_cgraph), sizeof(ggml_compute_params)) : nullptr;
 }

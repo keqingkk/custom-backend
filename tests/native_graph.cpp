@@ -11,6 +11,7 @@ namespace {
 decltype(ggml_backend_device_i::init_backend) cpu_init;
 decltype(ggml_backend_i::graph_compute) cpu_compute;
 int submissions = 0;
+bool external_pool = false;
 std::vector<ggml_op> submitted;
 
 ggml_backend_t observe_cpu(ggml_backend_dev_t dev, const char * params) {
@@ -25,6 +26,39 @@ ggml_backend_t observe_cpu(ggml_backend_dev_t dev, const char * params) {
         return cpu_compute(cpu, graph);
     };
     return backend;
+}
+
+// A plugin team enters the CPU worker directly. Calling the regular backend
+// here would silently give the entire graph back to the GGML thread pool.
+void check_submission() {
+    GGML_ASSERT(submissions == (external_pool ? 0 : 1));
+}
+
+void check_matmul(ggml_backend_t backend) {
+    ggml_context_ptr ctx(ggml_init({262144, nullptr, false}));
+    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
+    auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 128);
+    auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 16);
+    for (int i = 0; i < 64 * 16; ++i) ggml_get_data_f32(b)[i] = float(i / 64 + 1);
+    auto * y = ggml_scale(ctx.get(), ggml_mul_mat(ctx.get(), a, b), 0.5f);
+    auto * indices = ggml_argmax(ctx.get(), y);
+    ggml_build_forward_expand(graph, indices);
+    for (int run = 0; run < 2; ++run) {
+        // Reverse the row order to catch stale values on a reused team.
+        for (int i = 0; i < 64 * 128; ++i) {
+            ggml_get_data_f32(a)[i] = float(run ? 128 - i / 64 : i / 64 + 1);
+        }
+        submissions = 0;
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        check_submission();
+        for (int i = 0; i < 128 * 16; ++i) {
+            const int row = run ? 128 - i % 128 : i % 128 + 1;
+            GGML_ASSERT(ggml_get_data_f32(y)[i] == float(32 * row * (i / 128 + 1)));
+        }
+        for (int i = 0; i < 16; ++i) {
+            GGML_ASSERT(static_cast<int32_t *>(indices->data)[i] == (run ? 0 : 127));
+        }
+    }
 }
 
 void check_failure(ggml_backend_t backend) {
@@ -62,7 +96,7 @@ void check_workspace_reuse(ggml_backend_t backend) {
         auto * y = ggml_conv_transpose_1d(ctx.get(), k, x, 1, 0, 1);
         ggml_build_forward_expand(graph, y);
         GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
-        GGML_ASSERT(submitted.size() == 1 && submitted[0] == GGML_OP_CUSTOM);
+        if (!external_pool) GGML_ASSERT(submitted.size() == 1 && submitted[0] == GGML_OP_CUSTOM);
         for (int i = 0; i < length; ++i) GGML_ASSERT(ggml_get_data_f32(y)[i] == 2.f * (i + 1));
     };
     run(1024);
@@ -102,10 +136,13 @@ void check_fusion(ggml_backend_t backend, ggml_backend_set_abort_callback_t set_
     GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
     set_abort(backend, nullptr, nullptr);
     const bool fused = enabled && kind == norm_case::regular;
-    GGML_ASSERT(submissions == 1 && steps == ggml_graph_n_nodes(graph) - int(fused));
-    GGML_ASSERT(submitted[0] == (fused ? GGML_OP_RMS_NORM : GGML_OP_CUSTOM));
-    GGML_ASSERT(submitted[1] == GGML_OP_MUL);
-    GGML_ASSERT(submitted[2] == GGML_OP_CUSTOM);
+    check_submission();
+    GGML_ASSERT(steps == ggml_graph_n_nodes(graph) - int(fused));
+    if (!external_pool) {
+        GGML_ASSERT(submitted[0] == (fused ? GGML_OP_RMS_NORM : GGML_OP_CUSTOM));
+        GGML_ASSERT(submitted[1] == GGML_OP_MUL);
+        GGML_ASSERT(submitted[2] == GGML_OP_CUSTOM);
+    }
     GGML_ASSERT(ggml_graph_node(graph, 0) == norm && norm->op == GGML_OP_RMS_NORM);
     GGML_ASSERT(ggml_graph_node(graph, 1) == mul && mul->op == GGML_OP_MUL);
     for (int i = 0; i < rows * 4; ++i) {
@@ -118,7 +155,8 @@ void check_fusion(ggml_backend_t backend, ggml_backend_set_abort_callback_t set_
 } // namespace
 
 int main(int argc, char ** argv) {
-    GGML_ASSERT(argc == 3);
+    GGML_ASSERT(argc == 4);
+    external_pool = std::strcmp(argv[3], "plugin") == 0;
     const bool mixed = std::strcmp(argv[2], "native") != 0;
     const bool fusion = std::strcmp(argv[2], "mixed") == 0;
     ggml_backend_load_all_from_path(argv[1]);
@@ -138,6 +176,11 @@ int main(int argc, char ** argv) {
     set_threads(custom.get(), 4);
     if (std::strcmp(argv[2], "workspace") == 0) {
         check_workspace_reuse(custom.get());
+        dev->iface.init_backend = cpu_init;
+        return 0;
+    }
+    check_matmul(custom.get());
+    if (std::strcmp(argv[2], "hybrid") == 0) {
         dev->iface.init_backend = cpu_init;
         return 0;
     }
@@ -181,7 +224,8 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_set(input, x, 0, sizeof(x));
         submissions = 0;
         GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
-        GGML_ASSERT(submissions == 1 && submitted == expected);
+        check_submission();
+        if (!external_pool) GGML_ASSERT(submitted == expected);
         GGML_ASSERT(ggml_graph_node(graph, 1) == norm && norm->op == GGML_OP_RMS_NORM);
         GGML_ASSERT(ggml_graph_node(graph, 3) == indices && indices->op == GGML_OP_ARGMAX);
         const float * y = ggml_get_data_f32(scaled);

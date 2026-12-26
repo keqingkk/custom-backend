@@ -9,3 +9,4 @@
 !/operators/argmax.cpp
 !/operators/rms_norm.cpp
 /schedulers/*
+/threadpools/*

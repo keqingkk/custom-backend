@@ -2,10 +2,10 @@
 
 每个动态库注册一个已有的 GGML 算子枚举。根据插件需要的执行环境选择接口。
 
-| 接口 | 适用场景 | 支持的调度模式 |
+| 接口 | 适用场景 | 支持的线程池 |
 | --- | --- | --- |
-| [custom_op_init](../operator_api.h) | 按逻辑工作范围独立计算 | 默认模式、外部调度器 |
-| [custom_cpu_kernel_init](../cpu_kernel_api.h) | 依赖 GGML 线程组、同步或共享工作区 | 默认模式 |
+| [custom_op_init](../operator_api.h) | 按逻辑工作范围独立计算 | GGML 和插件 |
+| [custom_cpu_kernel_init](../cpu_kernel_api.h) | 依赖 GGML 线程组、同步或共享工作区 | GGML 和插件 |
 
 ## 范围插件
 
@@ -21,11 +21,11 @@
 
 `task_info` 中，`total_work` 为零时跳过计算，负数无效。`min_grain`、`alignment` 和 `max_parallelism` 必须为正。工作单位由插件定义。例如两个示例都按行划分，RMSNorm 的一个行号覆盖所有外层切片。
 
-[调度器](schedulers.md)通过 `task_context` 给出左闭右开区间 `[begin, end)` 和正步长 `step`。按 `begin, begin + step, …` 处理工作，不要再按 `worker_id` 二次切分。同一个工作线程可能多次收到任务。
+[子图执行器](../graph_executor.cpp)通过 `task_context` 给出左闭右开区间 `[begin, end)` 和正步长 `step`。按 `begin, begin + step, …` 处理工作，不要再按 `worker_id` 二次切分。最小粒度和对齐均为 1 时按线程编号交错划分，其余情况按对齐边界连续划分。两种线程池使用相同规则。
 
 ## CPU 内核插件
 
-导出 `custom_cpu_kernel_init`，填写 GGML 版本、张量大小、`sizeof(ggml_compute_params)`、算子枚举、`forward` 和 `plan`。使用 `CUSTOM_CPU_KERNEL(枚举后缀, 前向函数)` 宏可将规划函数设为 `ggml_graph_plan`。使用该宏时需自行链接与宿主匹配的 `ggml-cpu` 库。
+导出 `custom_cpu_kernel_init`，填写 GGML 版本、张量大小、`sizeof(ggml_compute_params)`、算子枚举、`forward` 和 `plan`。使用 `CUSTOM_CPU_KERNEL(枚举后缀, 前向函数)` 宏可将规划函数设为 `ggml_graph_plan`。使用该宏时需自行链接到宿主当前加载的同一份 `ggml-cpu` 库。切换到支持线程池替换的 CPU 构建时需同步核对插件依赖，不能混用 OpenMP 和非 OpenMP 屏障。
 
 此接口没有按节点匹配的 `supports` 回调。插件必须能处理该枚举下原生 CPU 支持且使用普通宿主存储的所有输入。如果只支持部分类型或布局，请使用范围插件。
 
@@ -48,5 +48,5 @@
 
 - 加载器只扫描后端入口同级 `operators/` 下的普通文件，跳过符号链接和子目录。扩展名须与平台匹配，如 `.dll` 或 `.so`。只放入可信插件。
 - 同一接口、同一算子枚举按文件名排序，选用首个通过校验的实现。单个库同时导出两个入口时，优先解析 CPU 内核入口。
-- 默认模式先查询范围插件，再为原生 CPU 支持的节点查询 CPU 内核插件，最后使用原生实现。专用打包缓冲区交给原生实现。外部调度器仅使用范围插件。
+- 两种线程池都先查询范围插件，再为原生 CPU 支持的节点查询 CPU 内核插件，最后使用原生实现。专用打包缓冲区交给原生实现。
 - 回调不得向库外抛出异常，不得释放或长期持有 GGML 张量。计算失败后直接返回错误，避免对原地操作重复计算。

@@ -1,9 +1,7 @@
 #include "loader.h"
-#include "native_scheduler.h"
-#include "task_ranges.h"
+#include "graph_executor.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -12,40 +10,11 @@ constexpr char name[] = "CustomCPU";
 
 struct backend_context {
     int threads = GGML_DEFAULT_N_THREADS;
-    const custom_scheduler * scheduler = nullptr;
-    void * state = nullptr;
-    native_context * native = nullptr;
+    graph_executor * executor = nullptr;
     ggml_abort_callback abort = nullptr;
     void * abort_data = nullptr;
 
-    ~backend_context() { reset(); }
-
-    void reset() {
-        native_free(native);
-        native = nullptr;
-        if (state) {
-            scheduler->destroy(state);
-            state = nullptr;
-        }
-    }
-
-    bool start() {
-        scheduler = find_scheduler();
-        if (scheduler) {
-            state = scheduler->init(threads);
-            if (!state) {
-                std::fprintf(stderr, "CustomCPU: scheduler init failed, using GGML CPU\n");
-            }
-        }
-        if (!state) native = native_init(threads);
-        if (!state && !native) {
-            std::fprintf(stderr, "CustomCPU: cannot initialize GGML CPU scheduler\n");
-            return false;
-        }
-        std::fprintf(stderr, "CustomCPU: scheduler=%s threads=%d\n",
-                     native ? "ggml-cpu" : "plugin", threads);
-        return true;
-    }
+    ~backend_context() { executor_free(executor); }
 };
 
 void set_abort_callback(ggml_backend_t backend, ggml_abort_callback callback, void * data) {
@@ -58,7 +27,8 @@ void set_n_threads(ggml_backend_t backend, int n) {
     auto & ctx = *static_cast<backend_context *>(backend->context);
     n = std::clamp(n, 1, GGML_MAX_N_THREADS);
     if (ctx.threads != n) {
-        ctx.reset();
+        executor_free(ctx.executor);
+        ctx.executor = nullptr;
         ctx.threads = n;
     }
 }
@@ -70,8 +40,6 @@ bool is_metadata(ggml_op op) {
 
 bool supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (is_metadata(op->op) || find_operator(op)) return true;
-    // External schedulers only implement the single-plugin dispatch ABI.
-    if (find_scheduler()) return false;
     auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     return cpu && ggml_backend_dev_supports_op(cpu, op);
 }
@@ -79,30 +47,9 @@ bool supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
 ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto & ctx = *static_cast<backend_context *>(backend->context);
     if (ggml_graph_n_nodes(graph) == 0) return GGML_STATUS_SUCCESS;
-    if (!ctx.native && !ctx.state && !ctx.start()) return GGML_STATUS_FAILED;
-    if (ctx.native) return native_compute(ctx.native, graph, ctx.abort, ctx.abort_data);
-
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-        auto * node = ggml_graph_node(graph, i);
-        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || is_metadata(node->op)) {
-            continue;
-        }
-        const auto * op = find_operator(node);
-        if (!op) {
-            return GGML_STATUS_FAILED;
-        }
-        const auto info = op->get_task_info(node);
-        if (!task_ranges::valid(info)) {
-            std::fprintf(stderr, "CustomCPU: invalid task description for %s\n", ggml_op_name(node->op));
-            return GGML_STATUS_FAILED;
-        }
-        if (info.total_work == 0) continue;
-        const auto status = ctx.scheduler->dispatch(ctx.state, op->compute, node, &info);
-        if (status != GGML_STATUS_SUCCESS) {
-            return status;
-        }
-    }
-    return GGML_STATUS_SUCCESS;
+    if (!ctx.executor) ctx.executor = executor_create(ctx.threads);
+    if (!ctx.executor) return GGML_STATUS_FAILED;
+    return executor_compute(ctx.executor, graph, ctx.abort, ctx.abort_data);
 }
 
 ggml_backend_t init_backend(ggml_backend_dev_t dev, const char *) {
@@ -129,7 +76,7 @@ ggml_backend_t init_backend(ggml_backend_dev_t dev, const char *) {
 ggml_backend_device_i device_interface() {
     ggml_backend_device_i iface{};
     iface.get_name = [](ggml_backend_dev_t) { return name; };
-    iface.get_description = [](ggml_backend_dev_t) { return "CPU operator plugins"; };
+    iface.get_description = [](ggml_backend_dev_t) { return "CPU operator and thread pool plugins"; };
     iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; };
     iface.get_memory = [](ggml_backend_dev_t, size_t * available, size_t * total) {
         *available = *total = 0;
@@ -145,7 +92,6 @@ ggml_backend_device_i device_interface() {
     iface.supports_op = supports_op;
     iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
         if (ggml_backend_buft_is_host(buft)) return true;
-        if (find_scheduler()) return false;
         auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         return cpu && ggml_backend_dev_supports_buft(cpu, buft);
     };
@@ -158,7 +104,7 @@ ggml_backend_reg_t registration() {
         {
             [](ggml_backend_reg_t) { return name; },
             [](ggml_backend_reg_t) -> size_t {
-                return (has_operators() || ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) ? 1 : 0;
+                return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) ? 1 : 0;
             },
             [](ggml_backend_reg_t r, size_t index) -> ggml_backend_dev_t {
                 static ggml_backend_device device{ device_interface(), r, nullptr };
@@ -168,7 +114,7 @@ ggml_backend_reg_t registration() {
                 if (std::strcmp(proc, "ggml_backend_set_n_threads") == 0) {
                     return reinterpret_cast<void *>(set_n_threads);
                 }
-                if (std::strcmp(proc, "ggml_backend_set_abort_callback") == 0 && !find_scheduler()) {
+                if (std::strcmp(proc, "ggml_backend_set_abort_callback") == 0) {
                     return reinterpret_cast<void *>(set_abort_callback);
                 }
                 return nullptr;

@@ -5,7 +5,7 @@
 #include "ggml-cpu/ggml-cpu-impl.h"
 
 // All workers in the GGML team call forward. Some kernels use barriers inside
-// the operation, so the range-based scheduler ABI cannot run these modules.
+// the operation, so both pool implementations must supply the complete team.
 struct custom_cpu_kernel {
     int ggml_api_version;
     size_t tensor_size;

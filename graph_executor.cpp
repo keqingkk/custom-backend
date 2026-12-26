@@ -1,4 +1,5 @@
-#include "native_scheduler.h"
+#include "graph_executor.h"
+#include "bridge/cpu_bridge.h"
 #include "cpu_kernel_api.h"
 #include "loader.h"
 #include "task_ranges.h"
@@ -13,22 +14,28 @@
 #include <thread>
 #include <vector>
 
-struct native_context {
+struct graph_executor {
     struct job {
         int index;
         int workers;
         custom_compute_fn compute;
         task_info info;
         ggml_tensor * dst;
-        native_context * owner;
+        graph_executor * owner;
         ggml_tensor proxy;
         const custom_cpu_kernel * kernel;
         bool wait_for_errors = false;
+#ifdef CUSTOM_CPU_TESTING
+        int callback_team = 0;
+#endif
     };
 
     int threads = 0;
     bool native_rms_norm_mul = false;
     ggml_backend_t cpu = nullptr;
+    const custom_threadpool * plugin = nullptr;
+    void * workers = nullptr;
+    const custom_cpu_bridge * bridge = nullptr;
     ggml_threadpool_t pool = nullptr;
     decltype(&ggml_threadpool_free) free_pool = nullptr;
 
@@ -43,21 +50,23 @@ struct native_context {
     std::atomic<ggml_status> status{GGML_STATUS_SUCCESS};
     std::atomic<int> finished{0};
 
-    ~native_context() {
+    ~graph_executor() {
+        if (workers) plugin->destroy(workers);
         if (scratch) ggml_backend_buffer_free(scratch);
-        if (cpu)     ggml_backend_free(cpu);
-        if (pool)    free_pool(pool);
+        if (bridge && pool) bridge->destroy(pool);
+        if (cpu) ggml_backend_free(cpu);
+        if (pool && !bridge) free_pool(pool);
     }
 };
 
 namespace {
 bool should_abort(void * userdata) {
-    auto & ctx = *static_cast<native_context *>(userdata);
+    auto & ctx = *static_cast<graph_executor *>(userdata);
     return ctx.status.load() != GGML_STATUS_SUCCESS || (ctx.abort && ctx.abort(ctx.abort_data));
 }
 
 void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
-    auto & job = *static_cast<native_context::job *>(userdata);
+    auto & job = *static_cast<graph_executor::job *>(userdata);
     auto & ctx = *job.owner;
     if (job.kernel) {
         // Even a single-task kernel sees the actual graph team, as in ggml-cpu.
@@ -66,6 +75,9 @@ void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
             ith, nth, ctx.work_size, ctx.work_data, ctx.pool, false,
         };
         job.kernel->forward(&params, job.dst);
+#ifdef CUSTOM_CPU_TESTING
+        if (ith == 0) job.callback_team = nth;
+#endif
         return;
     }
     // GGML chooses one team for the graph. Respect each plugin's own limit.
@@ -73,6 +85,9 @@ void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
     if (ith >= active) return;
     const auto task = task_ranges::native(job.info, ith, active);
     const auto result = job.compute(job.dst, &task);
+#ifdef CUSTOM_CPU_TESTING
+    if (ith == 0) job.callback_team = active;
+#endif
     if (result != GGML_STATUS_SUCCESS) {
         auto expected = GGML_STATUS_SUCCESS;
         ctx.status.compare_exchange_strong(expected, result);
@@ -92,7 +107,7 @@ void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
 
 // Leave both original tensors in place so ggml_cpu_try_fuse_ops can consume
 // them in one step. Match its eligibility checks before bypassing any plugin.
-bool can_fuse_rms_norm_mul(const native_context & ctx, const ggml_cgraph & graph, int i) {
+bool can_fuse_rms_norm_mul(const graph_executor & ctx, const ggml_cgraph & graph, int i) {
     if (!ctx.native_rms_norm_mul || !graph.use_counts || !graph.visited_hash_set.size ||
         !ggml_can_fuse(&graph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL})) {
         return false;
@@ -106,7 +121,7 @@ bool can_fuse_rms_norm_mul(const native_context & ctx, const ggml_cgraph & graph
            ggml_backend_supports_op(ctx.cpu, norm) && ggml_backend_supports_op(ctx.cpu, mul);
 }
 
-ggml_status prepare(native_context & ctx, ggml_cgraph & graph) {
+ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     const custom_cpu_kernel * planner = nullptr;
     for (int i = 0; i < graph.n_nodes; ++i) {
         auto * node = graph.nodes[i];
@@ -179,8 +194,8 @@ ggml_status prepare(native_context & ctx, ggml_cgraph & graph) {
 }
 } // namespace
 
-native_context * native_init(int n_threads) {
-    std::unique_ptr<native_context> ctx(new (std::nothrow) native_context);
+graph_executor * executor_create(int n_threads) {
+    std::unique_ptr<graph_executor> ctx(new (std::nothrow) graph_executor);
     if (!ctx) return nullptr;
     ctx->threads = n_threads;
     ctx->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -196,6 +211,25 @@ native_context * native_init(int n_threads) {
     set_threads(ctx->cpu, n_threads);
     set_abort(ctx->cpu, should_abort, ctx.get());
 
+    ctx->plugin = find_threadpool();
+    if (ctx->plugin) {
+        ctx->bridge = find_cpu_bridge(reg);
+        if (!ctx->bridge) {
+            std::fprintf(stderr, "CustomCPU: thread pool plugin requires a compatible ggml-cpu "
+                                 "bridge built with GGML_OPENMP=OFF\n");
+            return nullptr;
+        }
+        ctx->pool = ctx->bridge->create(n_threads);
+        if (!ctx->pool) return nullptr;
+        ctx->workers = ctx->plugin->create(n_threads);
+        if (!ctx->workers) {
+            std::fprintf(stderr, "CustomCPU: thread pool plugin creation failed\n");
+            return nullptr;
+        }
+        std::fprintf(stderr, "CustomCPU: threadpool=plugin capacity=%d\n", n_threads);
+        return ctx.release();
+    }
+
     // CPU is dynamically loaded. Use its registry instead of linking ggml-cpu.
     const auto create = reinterpret_cast<decltype(&ggml_threadpool_new)>(proc("ggml_threadpool_new"));
     const auto attach = reinterpret_cast<decltype(&ggml_backend_cpu_set_threadpool)>(proc("ggml_backend_cpu_set_threadpool"));
@@ -208,14 +242,15 @@ native_context * native_init(int n_threads) {
         attach(ctx->cpu, ctx->pool);
     }
 
+    std::fprintf(stderr, "CustomCPU: threadpool=ggml-cpu capacity=%d\n", n_threads);
     return ctx.release();
 }
 
-void native_free(native_context * ctx) {
+void executor_free(graph_executor * ctx) {
     delete ctx;
 }
 
-ggml_status native_compute(native_context * ctx, ggml_cgraph * graph,
+ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
                            ggml_abort_callback abort, void * abort_data) {
     ggml_cgraph mixed = *graph;
     ctx->status.store(GGML_STATUS_SUCCESS);
@@ -225,11 +260,36 @@ ggml_status native_compute(native_context * ctx, ggml_cgraph * graph,
     try {
         status = prepare(*ctx, mixed);
         if (status == GGML_STATUS_SUCCESS) {
-            status = ggml_backend_graph_compute(ctx->cpu, &mixed);
+            if (ctx->bridge) {
+                status = ctx->bridge->compute(ctx->pool, &mixed, should_abort, ctx,
+                                              ctx->plugin->run_team, ctx->workers);
+            } else {
+                status = ggml_backend_graph_compute(ctx->cpu, &mixed);
+            }
         }
     } catch (const std::bad_alloc &) {
         status = GGML_STATUS_ALLOC_FAILED;
     }
+#ifdef CUSTOM_CPU_TESTING
+    // Read worker zero's observations only after the whole team has joined.
+    // A loaded DLL or a prepared proxy alone does not prove execution.
+    if (std::getenv("CUSTOM_CPU_TEST_TRACE") && status == GGML_STATUS_SUCCESS) {
+        int nodes = 0, kernels = 0, ranges = 0;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            const auto * t = graph->nodes[i];
+            if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_op_is_empty(t->op)) ++nodes;
+        }
+        std::fprintf(stderr, "CustomCPU trace pool=%s nodes=%d", ctx->bridge ? "plugin" : "ggml", nodes);
+        for (const auto & job : ctx->jobs) {
+            if (!job.callback_team) continue;
+            if (job.kernel) ++kernels;
+            else ++ranges;
+            std::fprintf(stderr, " %d:%s:%s:%d", job.index, job.kernel ? "kernel" : "range",
+                         ggml_op_name(job.dst->op), job.callback_team);
+        }
+        std::fprintf(stderr, " kernels=%d ranges=%d\n", kernels, ranges);
+    }
+#endif
     ctx->nodes.clear();
     ctx->kernel_nodes.clear();
     ctx->jobs.clear();

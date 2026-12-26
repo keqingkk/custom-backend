@@ -33,7 +33,7 @@ endif()
 
 # Keep plugin paths independent of the generator's configuration subdirectory.
 set(output_dir "$<1:${CMAKE_BINARY_DIR}/bin>")
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/operators" "${CMAKE_BINARY_DIR}/bin/schedulers")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/operators" "${CMAKE_BINARY_DIR}/bin/threadpools")
 add_library(backend_deps INTERFACE)
 target_link_libraries(backend_deps INTERFACE plugin_deps)
 if(MINGW)
@@ -42,7 +42,7 @@ if(MINGW)
 else()
     target_link_libraries(backend_deps INTERFACE "${GGML_LIBRARY}")
 endif()
-add_library(ggml-custom MODULE backend.cpp loader.cpp native_scheduler.cpp)
+add_library(ggml-custom MODULE backend.cpp loader.cpp graph_executor.cpp)
 target_link_libraries(ggml-custom PRIVATE backend_deps ${CMAKE_DL_LIBS})
 target_compile_definitions(ggml-custom PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD
     GGML_BACKEND_SHARED CUSTOM_OP_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
@@ -59,14 +59,24 @@ function(add_custom_operator name)
     set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${output_dir}/operators")
 endfunction()
 
-# Keep scheduler deployment explicit since it changes the dispatch mode.
-function(add_custom_scheduler name)
+# Keep local pools outside bin until the matching CPU bridge is installed.
+function(add_custom_threadpool name)
     find_package(Threads REQUIRED)
-    add_library(${name} MODULE schedulers/${name}.cpp)
-    target_link_libraries(${name} PRIVATE plugin_deps Threads::Threads)
-    target_compile_definitions(${name} PRIVATE CUSTOM_SCHEDULER_BUILD)
-    set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/schedulers>")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/threadpools/${name}.c")
+        add_library(${name} MODULE threadpools/${name}.c)
+    else()
+        add_library(${name} MODULE threadpools/${name}.cpp)
+    endif()
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(${name} PRIVATE Threads::Threads)
+    target_compile_definitions(${name} PRIVATE CUSTOM_THREADPOOL_BUILD)
+    set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/threadpools>")
 endfunction()
+
+set(CUSTOM_BACKEND_THREADPOOL "" CACHE STRING "Local thread pool source name in threadpools/ (without extension)")
+if(CUSTOM_BACKEND_THREADPOOL)
+    add_custom_threadpool("${CUSTOM_BACKEND_THREADPOOL}")
+endif()
 
 option(CUSTOM_BACKEND_BUILD_EXAMPLES "Build the two plugin API examples" OFF)
 option(BUILD_TESTING "Build framework tests and their example plugins" OFF)
@@ -77,8 +87,10 @@ endif()
 
 if(BUILD_TESTING)
     enable_testing()
+    target_compile_definitions(ggml-custom PRIVATE CUSTOM_CPU_TESTING)
     find_package(Threads REQUIRED)
-    set(TEST_SCHEDULER "" CACHE FILEPATH "Optional scheduler module for integration tests")
+    set(TEST_THREADPOOL "" CACHE FILEPATH "Optional thread pool module to run against a bridge-enabled CPU")
+    set(TEST_MUL_MAT "" CACHE FILEPATH "Optional legacy CPU kernel for mixed subgraph tests")
     set(TEST_CONV_TRANSPOSE_1D "" CACHE FILEPATH "Optional CPU kernel module for the workspace regression test")
     add_executable(test-task-ranges tests/task_ranges.cpp)
     target_link_libraries(test-task-ranges PRIVATE plugin_deps)
@@ -89,25 +101,25 @@ if(BUILD_TESTING)
     target_link_libraries(failing-sqr PRIVATE plugin_deps Threads::Threads)
     target_compile_definitions(failing-sqr PRIVATE CUSTOM_OP_BUILD)
     set_target_properties(failing-sqr PROPERTIES PREFIX "")
-    add_test(NAME native_graph COMMAND "${CMAKE_COMMAND}"
-        "-DTEST=$<TARGET_FILE:test-native-graph>" "-DLLAMA_BIN=${LLAMA_BUILD_DIR}/bin"
-        "-DBACKEND=$<TARGET_FILE:ggml-custom>" "-DFAILURE=$<TARGET_FILE:failing-sqr>"
-        "-DARGMAX=$<TARGET_FILE:argmax>" "-DRMS_NORM=$<TARGET_FILE:rms_norm>"
-        "-DCONV_TRANSPOSE_1D=${TEST_CONV_TRANSPOSE_1D}"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_graph.cmake")
-    set_tests_properties(native_graph PROPERTIES TIMEOUT 60)
+    function(add_graph_check name pool)
+        add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}"
+            "-DTEST=$<TARGET_FILE:test-native-graph>" "-DLLAMA_BIN=${LLAMA_BUILD_DIR}/bin"
+            "-DBACKEND=$<TARGET_FILE:ggml-custom>" "-DFAILURE=$<TARGET_FILE:failing-sqr>"
+            "-DARGMAX=$<TARGET_FILE:argmax>" "-DRMS_NORM=$<TARGET_FILE:rms_norm>"
+            "-DTHREADPOOL=${pool}" "-DCONV_TRANSPOSE_1D=${TEST_CONV_TRANSPOSE_1D}"
+            "-DMUL_MAT=${TEST_MUL_MAT}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_graph.cmake")
+        set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+    endfunction()
+    add_graph_check(native_graph "")
+    if(TEST_THREADPOOL)
+        add_graph_check(threadpool_plugin "${TEST_THREADPOOL}")
+    endif()
     set(TEST_OPS "${LLAMA_BUILD_DIR}/bin/test-backend-ops${CMAKE_EXECUTABLE_SUFFIX}")
     if(EXISTS "${TEST_OPS}")
         add_test(NAME argmax COMMAND "${TEST_OPS}" test -b CustomCPU -o ARGMAX)
         add_test(NAME rms_norm COMMAND "${TEST_OPS}" test -b CustomCPU -o RMS_NORM)
         set_tests_properties(argmax rms_norm PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:ggml-custom>"
             ENVIRONMENT "GGML_BACKEND_PATH=./$<TARGET_FILE_NAME:ggml-custom>" TIMEOUT 60)
-        if(TEST_SCHEDULER)
-            add_test(NAME scheduler_plugin COMMAND "${CMAKE_COMMAND}"
-                "-DTEST_OPS=${TEST_OPS}" "-DBACKEND=$<TARGET_FILE:ggml-custom>"
-                "-DARGMAX=$<TARGET_FILE:argmax>" "-DRMS_NORM=$<TARGET_FILE:rms_norm>"
-                "-DSCHEDULER=${TEST_SCHEDULER}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scheduler.cmake")
-            set_tests_properties(scheduler_plugin PROPERTIES TIMEOUT 60)
-        endif()
     endif()
 endif()

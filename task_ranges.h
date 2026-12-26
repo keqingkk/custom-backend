@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-// The backend validates the descriptor and skips empty jobs before dispatch.
+// The backend validates the descriptor and skips empty jobs before computation.
 namespace task_ranges {
 inline bool valid(const task_info & info) {
     return info.total_work >= 0 && info.min_grain > 0 && info.alignment > 0 && info.max_parallelism > 0;
