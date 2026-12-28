@@ -1,10 +1,10 @@
-#include "fusion_api.h"
+#include "operator_api.h"
 
 #include <cmath>
 #include <cstring>
 
 // RMS_NORM + MUL example: contiguous F32 matrices with a per-column scale vector.
-static bool supports(const fusion_context * ctx) {
+static bool supports(const operator_context * ctx) {
     const auto * norm = ctx->nodes[0];
     const auto * x = norm->src[0];
     const auto * w = ctx->dst->src[1];
@@ -16,7 +16,7 @@ static bool supports(const fusion_context * ctx) {
            ggml_is_contiguous(w) && ggml_is_contiguous(ctx->dst);
 }
 
-static void compute(const ggml_compute_params * p, const fusion_context * ctx) {
+static void compute(const ggml_compute_params * p, const operator_context * ctx) {
     const auto * norm = ctx->nodes[0];
     const auto * x = static_cast<const float *>(norm->src[0]->data);
     const auto * w = static_cast<const float *>(ctx->dst->src[1]->data);
@@ -33,12 +33,12 @@ static void compute(const ggml_compute_params * p, const fusion_context * ctx) {
     }
 }
 
-extern "C" const custom_fusion * custom_fusion_init() {
+extern "C" const custom_operator * custom_operator_init() {
     static const ggml_op pattern[] = {GGML_OP_RMS_NORM, GGML_OP_MUL};
-    static const custom_fusion api = {
-        CUSTOM_FUSION_ABI_VERSION, sizeof(custom_fusion), GGML_BACKEND_API_VERSION,
+    static const custom_operator api = {
+        CUSTOM_OPERATOR_ABI_VERSION, sizeof(custom_operator), GGML_BACKEND_API_VERSION,
         sizeof(ggml_tensor), sizeof(ggml_compute_params), "norm_mul",
-        pattern, 2, 0, supports, nullptr, compute
+        pattern, 2, CUSTOM_OP_INFALLIBLE, supports, nullptr, compute, nullptr
     };
     return &api;
 }

@@ -5,7 +5,8 @@
 
 // Private interface between CustomCPU and the matching GGML CPU module.
 // Only the CPU module knows the layout of the passive execution state.
-#define CUSTOM_BRIDGE_SYMBOL "custom_cpu_bridge_v1"
+#define CUSTOM_BRIDGE_ABI_VERSION 1u
+#define CUSTOM_BRIDGE_SYMBOL "custom_cpu_bridge_init"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,7 +21,7 @@ struct custom_cpu_bridge {
 };
 
 typedef const struct custom_cpu_bridge * (*custom_bridge_query)(
-    int backend_api, size_t tensor_size, size_t graph_size, size_t params_size);
+    uint32_t bridge_abi, int backend_api, size_t tensor_size, size_t graph_size, size_t params_size);
 
 #ifdef __cplusplus
 }

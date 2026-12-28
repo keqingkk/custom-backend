@@ -2,6 +2,10 @@
 
 #include <array>
 #include <cstdio>
+#include <initializer_list>
+
+using task_ranges::task_context;
+using task_ranges::task_info;
 
 using partition_fn = task_context (*)(const task_info &, int, int);
 
@@ -34,6 +38,10 @@ int main() {
                     const int limit = task_ranges::worker_count(info, 8);
                     if (limit < 1 || limit > std::min(8, cap)) return 1;
                     if (grain == 1 && alignment == 1 && limit != std::min({work, cap, 8})) return 1;
+                    for (int id = 0; id < 8; ++id) {
+                        const auto t = task_ranges::partition(info, id, 8);
+                        if (t.num_workers != limit || (t.begin == t.end) != (id >= limit)) return 1;
+                    }
                     // GGML may start fewer workers than requested.
                     for (int n = 1; n <= limit; ++n) {
                         if (!check(info, n, task_ranges::native) || !check(info, n, task_ranges::contiguous)) {

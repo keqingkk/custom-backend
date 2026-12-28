@@ -96,13 +96,14 @@ static enum ggml_status team_compute(ggml_threadpool_t tp, struct ggml_cgraph * 
     return ok && state->ran ? tp->ec : GGML_STATUS_FAILED;
 }
 
-GGML_BACKEND_API const struct custom_cpu_bridge * custom_cpu_bridge_v1(
-    int backend_api, size_t tensor_size, size_t graph_size, size_t params_size);
+GGML_BACKEND_API const struct custom_cpu_bridge * custom_cpu_bridge_init(
+    uint32_t bridge_abi, int backend_api, size_t tensor_size, size_t graph_size, size_t params_size);
 
-const struct custom_cpu_bridge * custom_cpu_bridge_v1(
-        int backend_api, size_t tensor_size, size_t graph_size, size_t params_size) {
+const struct custom_cpu_bridge * custom_cpu_bridge_init(
+        uint32_t bridge_abi, int backend_api, size_t tensor_size, size_t graph_size, size_t params_size) {
     static const struct custom_cpu_bridge api = { team_create, team_destroy, team_compute };
-    if (backend_api != GGML_BACKEND_API_VERSION || tensor_size != sizeof(struct ggml_tensor) ||
+    if (bridge_abi != CUSTOM_BRIDGE_ABI_VERSION || backend_api != GGML_BACKEND_API_VERSION ||
+        tensor_size != sizeof(struct ggml_tensor) ||
         graph_size != sizeof(struct ggml_cgraph) || params_size != sizeof(struct ggml_compute_params)) {
         return NULL;
     }

@@ -1,8 +1,6 @@
 #include "loader.h"
 #include "bridge/cpu_bridge.h"
-#include "cpu_kernel_api.h"
 #include "fusion.h"
-#include "operator_features.h"
 
 #include <algorithm>
 #include <array>
@@ -68,93 +66,75 @@ fs::path module_directory() {
 #endif
 }
 
-template <typename T>
-bool compatible(const T * api) {
-    return api && api->ggml_api_version == GGML_BACKEND_API_VERSION &&
-           api->tensor_size == sizeof(ggml_tensor);
-}
-
-struct op_features {
-    uint32_t flags = 0;
-    custom_op_allow_fusion_fn allow = nullptr;
-
-    bool permits(const custom_fusion * fusion) const {
-        if (!fusion) return (flags & CUSTOM_OP_NATIVE_RMS_NORM_MUL) != 0;
-        return allow ? allow(fusion) : (flags & CUSTOM_OP_ALLOW_CUSTOM_FUSION) != 0;
-    }
-};
-
 enum class module_kind { op, pool, fusion };
 
+bool valid_operator(const custom_operator * api, bool fused) {
+    if (!api || api->abi_version != CUSTOM_OPERATOR_ABI_VERSION ||
+        api->struct_size < sizeof(custom_operator) ||
+        api->ggml_api_version != GGML_BACKEND_API_VERSION ||
+        api->tensor_size != sizeof(ggml_tensor) || api->params_size != sizeof(ggml_compute_params) ||
+        !api->name || !api->name[0] || !api->pattern || !api->supports || !api->forward) {
+        return false;
+    }
+    if (fused) {
+        if (api->pattern_size < 2 || api->pattern_size > CUSTOM_OPERATOR_MAX_NODES ||
+            api->allow_fusion || (api->flags & ~(CUSTOM_OP_INFALLIBLE | CUSTOM_OP_ALLOW_EXACT_ALIAS))) {
+            return false;
+        }
+        for (int i = 0; i < api->pattern_size; ++i) {
+            if (!eligible_fusion_op(api->pattern[i])) return false;
+        }
+        return true;
+    }
+    if (api->pattern_size != 1 ||
+        (api->flags & ~(CUSTOM_OP_INFALLIBLE | CUSTOM_OP_NATIVE_RMS_NORM_MUL | CUSTOM_OP_ALLOW_CUSTOM_FUSION))) {
+        return false;
+    }
+    const auto op = api->pattern[0];
+    return op > GGML_OP_NONE && op < GGML_OP_COUNT && !ggml_op_is_empty(op);
+}
+
 struct registry {
-    std::array<const custom_op *, GGML_OP_COUNT> ops{};
-    std::array<const custom_cpu_kernel *, GGML_OP_COUNT> kernels{};
-    std::array<op_features, GGML_OP_COUNT> range_features{};
-    std::array<op_features, GGML_OP_COUNT> kernel_features{};
-    std::array<std::vector<const custom_fusion *>, GGML_OP_COUNT> fusions;
+    std::array<const custom_operator *, GGML_OP_COUNT> ops{};
+    std::array<std::vector<const custom_operator *>, GGML_OP_COUNT> fusions;
     size_t fusion_count = 0;
     const custom_threadpool * threadpool = nullptr;
     size_t count = 0;
 
-    op_features load_features(const module_ptr & handle) {
-        const auto get = symbol<custom_op_features_fn>(handle, "custom_op_features");
-        return {get ? get() : 0u, symbol<custom_op_allow_fusion_fn>(handle, "custom_op_allow_fusion")};
-    }
-
-    bool load_fusion(const module_ptr & handle, const char * filename) {
-        auto init = symbol<decltype(&custom_fusion_init)>(handle, "custom_fusion_init");
-        const auto * api = init ? init() : nullptr;
-        if (!valid_fusion(api)) {
-            std::fprintf(stderr, "CustomCPU: incompatible fusion %s\n", filename);
+    bool load_operator(const module_ptr & handle, const char * filename, bool fused) {
+        auto init = symbol<decltype(&custom_operator_init)>(handle, CUSTOM_OPERATOR_SYMBOL);
+        if (!init) {
+            std::fprintf(stderr, "CustomCPU: skipping %s, missing %s (rebuild for operator ABI %u)\n",
+                         filename, CUSTOM_OPERATOR_SYMBOL, CUSTOM_OPERATOR_ABI_VERSION);
             return false;
         }
-        auto & entries = fusions[api->pattern[0]];
-        for (const auto * entry : entries) {
-            if (entry->pattern_size == api->pattern_size &&
-                std::equal(api->pattern, api->pattern + api->pattern_size, entry->pattern)) {
-                std::fprintf(stderr, "CustomCPU: skipping duplicate fusion pattern %s\n", filename);
-                return false;
-            }
+        const auto * api = init();
+        if (!valid_operator(api, fused)) {
+            std::fprintf(stderr, "CustomCPU: invalid operator ABI or pattern in %s/%s\n",
+                         fused ? "fusions" : "operators", filename);
+            return false;
         }
-        entries.push_back(api);
-        ++fusion_count;
-        std::fprintf(stderr, "CustomCPU: loaded fusion %s (%s)\n", api->name, filename);
-        return true;
-    }
-
-    bool load_operator(const module_ptr & handle, const char * filename) {
-        auto cpu_init = symbol<decltype(&custom_cpu_kernel_init)>(handle, "custom_cpu_kernel_init");
-        if (cpu_init) {
-            const auto * kernel = cpu_init();
-            if (!compatible(kernel) || kernel->params_size != sizeof(ggml_compute_params) ||
-                kernel->op <= GGML_OP_NONE || kernel->op >= GGML_OP_COUNT ||
-                !kernel->forward || !kernel->plan) {
-                std::fprintf(stderr, "CustomCPU: incompatible CPU kernel %s\n", filename);
+        const auto first = api->pattern[0];
+        if (fused) {
+            auto & entries = fusions[first];
+            for (const auto * entry : entries) {
+                if (entry->pattern_size == api->pattern_size &&
+                    std::equal(api->pattern, api->pattern + api->pattern_size, entry->pattern)) {
+                    std::fprintf(stderr, "CustomCPU: skipping duplicate fusion pattern %s\n", filename);
+                    return false;
+                }
+            }
+            entries.push_back(api);
+            ++fusion_count;
+            std::fprintf(stderr, "CustomCPU: loaded fusion %s (%s)\n", api->name, filename);
+        } else {
+            if (ops[first]) {
+                std::fprintf(stderr, "CustomCPU: skipping duplicate operator %s\n", filename);
                 return false;
             }
-            if (kernels[kernel->op]) {
-                std::fprintf(stderr, "CustomCPU: skipping duplicate CPU kernel %s\n", filename);
-                return false;
-            }
-            kernel_features[kernel->op] = load_features(handle);
-            kernels[kernel->op] = kernel;
+            ops[first] = api;
             ++count;
-            return true;
         }
-        auto init = symbol<decltype(&custom_op_init)>(handle, "custom_op_init");
-        const auto * op = init ? init() : nullptr;
-        if (!compatible(op) || op->op <= GGML_OP_NONE || op->op >= GGML_OP_COUNT ||
-            !op->supports || !op->get_task_info || !op->compute) {
-            std::fprintf(stderr, "CustomCPU: incompatible operator %s\n", filename);
-            return false;
-        }
-        if (ops[op->op]) {
-            std::fprintf(stderr, "CustomCPU: skipping duplicate operator %s\n", filename);
-            return false;
-        }
-        range_features[op->op] = load_features(handle);
-        ops[op->op] = op;
-        ++count;
         return true;
     }
 
@@ -195,12 +175,9 @@ struct registry {
                     std::fprintf(stderr, "CustomCPU: cannot load %s\n", filename.c_str());
                     continue;
                 }
-                bool loaded = false;
-                switch (kind) {
-                    case module_kind::op:     loaded = load_operator(handle, filename.c_str()); break;
-                    case module_kind::pool:   loaded = load_threadpool(handle, filename.c_str()); break;
-                    case module_kind::fusion: loaded = load_fusion(handle, filename.c_str()); break;
-                }
+                const bool loaded = kind == module_kind::pool
+                    ? load_threadpool(handle, filename.c_str())
+                    : load_operator(handle, filename.c_str(), kind == module_kind::fusion);
                 if (loaded) {
                     // Callback pointers remain valid for the process lifetime.
                     handle.release();
@@ -248,7 +225,7 @@ bool host_storage(const ggml_tensor * node) {
     return true;
 }
 
-const std::vector<const custom_fusion *> & fusion_candidates(ggml_op first) {
+const std::vector<const custom_operator *> & fusion_candidates(ggml_op first) {
     return plugins().fusions[first];
 }
 
@@ -256,27 +233,27 @@ bool has_fusions() {
     return plugins().fusion_count != 0;
 }
 
-bool allows_fusion(const ggml_tensor * node, bool has_pool, const custom_fusion * fusion) {
-    // Use the same selection as ordinary execution. An unrelated installed
-    // implementation must not veto a matching implementation's decision.
-    if (find_operator(node)) return plugins().range_features[node->op].permits(fusion);
-    if (has_pool && find_cpu_kernel(node)) return plugins().kernel_features[node->op].permits(fusion);
-    return true;
+const custom_operator * find_operator(const ggml_tensor * node) {
+    const auto * api = plugins().ops[node->op];
+    if (!api || !host_storage(node)) return nullptr;
+    // GGML asks about const nodes before allocation. The ABI permits writes
+    // only in forward(), never during capability queries.
+    const operator_context ctx{&node, 1, const_cast<ggml_tensor *>(node), nullptr};
+    return api->supports(&ctx) ? api : nullptr;
 }
 
-bool range_op_is_infallible(ggml_op op) {
-    return (plugins().range_features[op].flags & CUSTOM_OP_INFALLIBLE) != 0;
-}
-
-const custom_op * find_operator(const ggml_tensor * node) {
-    const auto & registry = plugins();
-    const auto * op = registry.ops[node->op];
-    return op && host_storage(node) && op->supports(node) ? op : nullptr;
-}
-
-const custom_cpu_kernel * find_cpu_kernel(const ggml_tensor * node) {
-    const auto * kernel = plugins().kernels[node->op];
-    return kernel && host_storage(node) ? kernel : nullptr;
+const char * plan_operator(operator_match & match, int capacity) {
+    auto & plan = match.plan;
+    plan = {0, 1, capacity};
+    if (match.plugin->plan && !match.plugin->plan(&match.context, capacity, &plan)) {
+        return "plan declined";
+    }
+    if (plan.n_tasks < 1 || plan.n_tasks > capacity) return "invalid task count";
+    if (!plan.alignment || (plan.alignment & (plan.alignment - 1)) ||
+        plan.alignment > PTRDIFF_MAX || plan.work_size > PTRDIFF_MAX - (plan.alignment - 1)) {
+        return "invalid workspace";
+    }
+    return nullptr;
 }
 
 const custom_threadpool * find_threadpool() {
@@ -301,6 +278,6 @@ const custom_cpu_bridge * find_cpu_bridge(ggml_backend_reg_t cpu) {
     if (!module) return nullptr;
     auto get = symbol<custom_bridge_query>(module, CUSTOM_BRIDGE_SYMBOL);
 #endif
-    return get ? get(GGML_BACKEND_API_VERSION, sizeof(ggml_tensor),
+    return get ? get(CUSTOM_BRIDGE_ABI_VERSION, GGML_BACKEND_API_VERSION, sizeof(ggml_tensor),
                      sizeof(ggml_cgraph), sizeof(ggml_compute_params)) : nullptr;
 }

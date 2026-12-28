@@ -1,14 +1,12 @@
 #include "fusion.h"
-#include "loader.h"
 #include "ggml-impl.h"
 
 #include <cstdio>
 #include <cstdint>
 
-namespace {
-// V1 handles pure tensor chains only. Do not hide arbitrary callbacks,
+// Fusion handles pure tensor chains only. Do not hide arbitrary callbacks,
 // state updates, explicit copies into another tensor, or metadata operations.
-bool eligible_op(ggml_op op) {
+bool eligible_fusion_op(ggml_op op) {
     if (op <= GGML_OP_NONE || op >= GGML_OP_COUNT || ggml_op_is_empty(op)) return false;
     switch (op) {
         case GGML_OP_MAP_CUSTOM1:
@@ -26,6 +24,16 @@ bool eligible_op(ggml_op op) {
     }
 }
 
+namespace {
+// Only the single-node implementation that would handle this input may veto.
+// A null candidate denotes the native RMS_NORM + MUL implementation.
+bool allows_fusion(const ggml_tensor * node, const custom_operator * candidate) {
+    const auto * op = find_operator(node);
+    if (!op) return true;
+    if (!candidate) return (op->flags & CUSTOM_OP_NATIVE_RMS_NORM_MUL) != 0;
+    return op->allow_fusion ? op->allow_fusion(candidate) : (op->flags & CUSTOM_OP_ALLOW_CUSTOM_FUSION) != 0;
+}
+
 // At compute time the allocator may already have reused an early input
 // for the final output. Compare actual byte spans, not just tensor identity.
 bool safe_input(const ggml_tensor * input, const ggml_tensor * dst, uint32_t flags) {
@@ -33,14 +41,14 @@ bool safe_input(const ggml_tensor * input, const ggml_tensor * dst, uint32_t fla
     const auto a = reinterpret_cast<uintptr_t>(input->data);
     const auto b = reinterpret_cast<uintptr_t>(dst->data);
     if (a == b) {
-        return (flags & CUSTOM_FUSION_ALLOW_EXACT_ALIAS) &&
+        return (flags & CUSTOM_OP_ALLOW_EXACT_ALIAS) &&
                input->type == dst->type && ggml_are_same_shape(input, dst) &&
                ggml_are_same_stride(input, dst);
     }
     return a < b ? b - a >= ggml_nbytes(input) : a - b >= ggml_nbytes(dst);
 }
 
-const char * rejection(const ggml_cgraph & graph, int start, int capacity, fusion_match & match) {
+const char * rejection(const ggml_cgraph & graph, int start, int capacity, operator_match & match) {
     const auto & ctx = match.context;
     const auto * api = match.plugin;
     if (!graph.use_counts || !graph.visited_hash_set.size) return "missing use counts";
@@ -67,37 +75,15 @@ const char * rejection(const ggml_cgraph & graph, int start, int capacity, fusio
             }
         }
         if (!linked) return "not a chain";
-        if (!allows_fusion(node, true, api)) return "operator veto";
+        if (!allows_fusion(node, api)) return "operator veto";
     }
 
     if (!api->supports(&ctx)) return "unsupported input";
-    if (api->plan && !api->plan(&ctx, capacity, &match.plan)) return "plan declined";
-    const auto & plan = match.plan;
-    if (!plan.alignment || (plan.alignment & (plan.alignment - 1)) ||
-        plan.alignment > PTRDIFF_MAX || plan.work_size > PTRDIFF_MAX - (plan.alignment - 1)) {
-        return "invalid workspace";
-    }
-    return nullptr;
+    return plan_operator(match, capacity);
 }
 } // namespace
 
-bool valid_fusion(const custom_fusion * api) {
-    if (!api || api->abi_version != CUSTOM_FUSION_ABI_VERSION ||
-        api->struct_size < sizeof(custom_fusion) ||
-        api->ggml_api_version != GGML_BACKEND_API_VERSION ||
-        api->tensor_size != sizeof(ggml_tensor) || api->params_size != sizeof(ggml_compute_params) ||
-        !api->name || !api->name[0] || !api->pattern ||
-        api->pattern_size < 2 || api->pattern_size > CUSTOM_FUSION_MAX_NODES ||
-        (api->flags & ~uint32_t(CUSTOM_FUSION_ALLOW_EXACT_ALIAS)) || !api->supports || !api->forward) {
-        return false;
-    }
-    for (int j = 0; j < api->pattern_size; ++j) {
-        if (!eligible_op(api->pattern[j])) return false;
-    }
-    return true;
-}
-
-fusion_match match_fusion(const ggml_cgraph & graph, int start, int capacity, bool trace) {
+operator_match match_fusion(const ggml_cgraph & graph, int start, int capacity, bool trace) {
     auto ** nodes = graph.nodes + start;
     for (const auto * api : fusion_candidates(nodes[0]->op)) {
         const int n = api->pattern_size;
@@ -106,7 +92,7 @@ fusion_match match_fusion(const ggml_cgraph & graph, int start, int capacity, bo
         while (j < n && nodes[j]->op == api->pattern[j]) ++j;
         if (j != n) continue;
 
-        fusion_match match{api, {nodes, n, nodes[n - 1]}};
+        operator_match match{api, {nodes, n, nodes[n - 1], nullptr}};
         const char * reason = rejection(graph, start, capacity, match);
         if (trace) {
             std::fprintf(stderr, "CustomCPU fusion [%d,%d) %s: %s\n",
@@ -130,5 +116,5 @@ bool can_fuse_native(const ggml_cgraph & graph, int start, ggml_backend_t cpu, b
            mul->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
            weight->ne[0] == norm->ne[0] && weight->nb[0] == sizeof(float) &&
            ggml_backend_supports_op(cpu, norm) && ggml_backend_supports_op(cpu, mul) &&
-           allows_fusion(norm, has_pool, nullptr) && allows_fusion(mul, has_pool, nullptr);
+           (!has_pool || (allows_fusion(norm, nullptr) && allows_fusion(mul, nullptr)));
 }

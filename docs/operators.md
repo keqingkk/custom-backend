@@ -1,53 +1,84 @@
-# 算子插件协议
+# 统一算子协议
 
-每个动态库注册一个已有的 GGML 算子枚举。根据插件需要的执行环境选择接口。
+单算子和融合算子共用 [operator_api.h](../operator_api.h)。每个动态库注册一个 `custom_operator`，由模式长度和部署目录区分用途。线程池仍使用独立的 [threadpool_api.h](../threadpool_api.h)。
 
-| 接口 | 适用场景 | 支持的线程池 |
+| 模式长度 | 运行时目录 | 示例 |
 | --- | --- | --- |
-| [custom_op_init](../operator_api.h) | 按逻辑工作范围独立计算 | GGML 和插件 |
-| [custom_cpu_kernel_init](../cpu_kernel_api.h) | 依赖 GGML 线程组、同步或共享工作区 | GGML 和插件 |
+| 1 | `operators/` | [ArgMax](../operators/argmax.cpp)、[RMSNorm](../operators/rms_norm.cpp) |
+| 2 到 32 | `fusions/` | [RMSNorm + MUL](../fusions/norm_mul.cpp) |
 
-## 范围插件
+## 注册与匹配
 
-参考 [argmax.cpp](../operators/argmax.cpp) 和 [rms_norm.cpp](../operators/rms_norm.cpp)，以 C 链接方式导出 `custom_op_init`，返回静态只读的 `custom_op` 描述符。
+以 C 链接方式导出 `custom_operator_init(void)`。返回的描述符、名称、模式数组和函数指针在进程内保持有效且不可变。下例假设已经实现 `supports` 和 `forward`。
 
-| 字段 | 约定 |
+```cpp
+#include "operator_api.h"
+
+bool supports(const operator_context *);
+void forward(const ggml_compute_params *, const operator_context *);
+
+extern "C" const custom_operator * custom_operator_init() {
+    static const ggml_op pattern[] = {GGML_OP_ADD};
+    static const custom_operator api = {
+        CUSTOM_OPERATOR_ABI_VERSION, sizeof(custom_operator), GGML_BACKEND_API_VERSION,
+        sizeof(ggml_tensor), sizeof(ggml_compute_params),
+        "my_add", pattern, 1, 0,
+        supports, nullptr, forward, nullptr
+    };
+    return &api;
+}
+```
+
+加载器检查协议版本、描述符长度、GGML 后端版本、张量和计算参数大小、非空名称、枚举序列、标志和回调。目录与模式长度必须相符。同一序列只注册按文件名排序首个通过校验的实现，不支持按输入切换同模式的多个动态库。只加载可信插件，变更后重启宿主。
+
+在同一子图的每个起点，先尝试[融合匹配](fusions.md)，再选择单节点实现。只允许插件接管普通宿主存储，专用打包缓冲区保留给原生内核。单算子未命中或规划被拒绝时，若 GGML CPU 支持则执行原生实现，否则返回失败。
+
+## 回调约定
+
+`operator_context.nodes` 按图中顺序指向原始节点，`node_count` 与模式长度相同，`dst` 是最后一个节点。单算子满足 `nodes[0] == dst`。回调应可重入，不得抛出跨库异常，也不能在返回后持有传入的指针。
+
+| 回调 | 约定 |
 | --- | --- |
-| `ggml_api_version`、`tensor_size` | 分别填写 `GGML_BACKEND_API_VERSION` 和 `sizeof(ggml_tensor)` |
-| `op` | 要接管的 GGML 算子枚举 |
-| `supports(dst)` | 判断是否支持张量类型、形状、步长和算子参数。数据可能尚未分配 |
-| `get_task_info(dst)` | 返回工作量、最小粒度、对齐要求和并行度上限 |
-| `compute(dst, task)` | 计算分配到的范围并返回 `ggml_status` |
+| `supports(ctx)` | 必需。只读查询类型、形状、布局、广播、原地操作和参数。可能多次调用，分图时尚未分配数据。 |
+| `plan(ctx, capacity, result)` | 可选。每次匹配单独规划，默认值为 `{0, 1, capacity}`。返回 false 放弃该次匹配。 |
+| `forward(params, ctx)` | 必需。实际线程组的每个编号调用一次。只写最终输出、自己的错误状态和约定的工作区。 |
+| `allow_fusion(candidate)` | 仅单算子可选。判断是否授权候选融合替代本算子，覆盖统一授权标志。 |
 
-`task_info` 中，`total_work` 为零时跳过计算，负数无效。`min_grain`、`alignment` 和 `max_parallelism` 必须为正。工作单位由插件定义。例如两个示例都按行划分，RMSNorm 的一个行号覆盖所有外层切片。
+### 工作区与并行度
 
-[子图执行器](../graph_executor.cpp)通过 `task_context` 给出左闭右开区间 `[begin, end)` 和正步长 `step`。按 `begin, begin + step, …` 处理工作，不要再按 `worker_id` 二次切分。最小粒度和对齐均为 1 时按线程编号交错划分，其余情况按对齐边界连续划分。两种线程池使用相同规则。
+- `operator_plan.work_size` 是整组线程共享的字节数，`alignment` 必须为正的二次幂。按线程上限 `capacity` 预留足够空间。框架对各节点的需求分别校验，在节点屏障之间复用能满足最大需求的缓冲区。
+- `n_tasks` 是给 GGML 图规划器的并行度建议，范围为 1 到 `capacity`。实际 `params->nth` 取决于整张子图和运行环境。即使请求 1 个任务，也可能有多个线程进入回调。以 `params->ith`、`params->nth` 分配工作。
+- `params->wsize` 是本节点请求的字节数，零字节时 `wdata` 为空。工作区不保证清零。使用 GGML 屏障时必须链接到宿主实际加载的同一份 CPU 库，所有线程按相同顺序进入屏障，包含没有计算任务的线程。
 
-## CPU 内核插件
+独立行任务可选用 [task_ranges.h](../task_ranges.h) 中的 C++ 工具。范围由插件自己计算。以 RMSNorm 的交错行分配为例：
 
-导出 `custom_cpu_kernel_init`，填写 GGML 版本、张量大小、`sizeof(ggml_compute_params)`、算子枚举、`forward` 和 `plan`。使用 `CUSTOM_CPU_KERNEL(枚举后缀, 前向函数)` 宏可将规划函数设为 `ggml_graph_plan`。使用该宏时需自行链接到宿主当前加载的同一份 `ggml-cpu` 库。切换到支持线程池替换的 CPU 构建时需同步核对插件依赖，不能混用 OpenMP 和非 OpenMP 屏障。
+```cpp
+const task_ranges::task_info info{ctx->dst->ne[1], 1, 1, GGML_MAX_N_THREADS};
+const auto task = task_ranges::partition(info, params->ith, params->nth);
+for (int64_t row = task.begin; row < task.end; row += task.step) {
+    // 计算当前行。
+}
+```
 
-此接口没有按节点匹配的 `supports` 回调。插件必须能处理该枚举下原生 CPU 支持且使用普通宿主存储的所有输入。如果只支持部分类型或布局，请使用范围插件。
+四个字段依次为逻辑工作量、最小粒度、切分点对齐和并行度上限。最小粒度与对齐均为 1 时交错划分，其他情况连续划分。未参与计算的线程获得空范围。需要内部同步的算子可直接使用整个线程组。
 
-后端将同一子图的内核插件节点一起规划。各模块须使用兼容的规划函数。`forward` 接收实际线程编号、线程数、工作区和线程池。所有工作线程都会进入回调，使用屏障时必须保证所有线程按相同顺序到达。工作区随上下文复用，`wsize` 表示本次计划大小，为零时 `wdata` 为空。
+### 错误与授权
 
-## 可选能力声明
+在普通 `forward` 调用中，`ctx->status` 指向本线程的局部状态，初始值为 `GGML_STATUS_SUCCESS`。失败时写入 `*ctx->status = GGML_STATUS_FAILED`，仍须完成必要的线程同步。执行器在 GGML 检查中止前汇总错误，返回首个记录的失败，不重算已提交的子图。查询和规划阶段的 `status` 为空。
 
-两类插件都可以导出 `extern "C" CUSTOM_FEATURE_EXPORT uint32_t custom_op_features()`，返回 [operator_features.h](../operator_features.h) 中标志的按位或。省略时所有标志默认为零。
+| 标志 | 适用范围 | 含义 |
+| --- | --- | --- |
+| `CUSTOM_OP_INFALLIBLE` | 全部 | 保证所有工作线程都成功，省略额外错误汇总，`forward` 的 `status` 也为空 |
+| `CUSTOM_OP_NATIVE_RMS_NORM_MUL` | 单算子 | 允许原生 F32 融合内核替代该实现 |
+| `CUSTOM_OP_ALLOW_CUSTOM_FUSION` | 单算子 | 允许自定义融合替代该实现 |
+| `CUSTOM_OP_ALLOW_EXACT_ALIAS` | 融合 | 允许外部输入和最终输出完全重叠，具体输入仍须在 `supports` 中核对 |
 
-- `CUSTOM_OP_NATIVE_RMS_NORM_MUL` 允许 GGML 的 F32 融合内核替代本插件。授权按当前节点实际命中的实现判断，未命中的插件不再阻止融合。
-- `CUSTOM_OP_ALLOW_CUSTOM_FUSION` 允许[自定义融合内核](fusions.md)替代本插件。也可导出 `extern "C" CUSTOM_FEATURE_EXPORT bool custom_op_allow_fusion(const custom_fusion * fusion)` 逐条判断，返回值覆盖此标志。两种授权相互独立。旧插件未声明新权限时，仍可独立执行。依赖回调副作用的插件应保留默认设置。
-- `CUSTOM_OP_INFALLIBLE` 仅适用于范围插件。只有在 `supports` 通过后所有线程的 `compute` 都保证成功时才可声明。后端将省略额外的错误汇总，错误声明可能导致后续节点提前执行。
+## 构建与迁移
 
-## 构建与部署
+**本次统一协议不兼容旧算子插件。** 后端只查询新入口。旧库会记录缺少入口并跳过，不会按新布局解读。建议保留旧构建目录，另建目录编译和部署新版插件。
 
-1. 在 `operators/` 下创建自己的 `my_op.cpp` 或 `my_op.c`。仓库默认忽略该目录中的本地插件源码。
-2. 在 [CMakeLists.txt](../CMakeLists.txt) 的函数定义之后添加 `add_custom_operator(my_op)`。该函数设置导出宏 `CUSTOM_OP_BUILD` 并链接 `ggml-base`。按需为目标添加额外依赖。
-3. 配置后执行 `cmake --build build --target my_op`，产物位于 `build/bin/operators/`。也可直接将兼容的插件放入此目录，重启宿主进程。
+- 原范围算子把任务划分移入 `forward`，有需要时使用上面的可选工具。原错误返回值改写到工作线程自己的 `status`。
+- 原 CPU 内核给出明确的 `supports`，将图级规划改为当前节点的工作区需求，原目标张量从 `ctx->dst` 获取。
+- 原融合插件使用相同描述符和回调，保留节点序列。融合授权和错误保证均写入描述符，不再单独导出能力函数。
 
-## 加载与回退
-
-- 加载器只扫描后端入口同级 `operators/` 下的普通文件，跳过符号链接和子目录。扩展名须与平台匹配，如 `.dll` 或 `.so`。只放入可信插件。
-- 同一接口、同一算子枚举按文件名排序，选用首个通过校验的实现。单个库同时导出两个入口时，优先解析 CPU 内核入口。
-- 两种线程池都先查询范围插件，再为原生 CPU 支持的节点查询 CPU 内核插件，最后使用原生实现。专用打包缓冲区交给原生实现。
-- 回调不得向库外抛出异常，不得释放或长期持有 GGML 张量。计算失败后直接返回错误，避免对原地操作重复计算。
+在 `operators/` 或 `fusions/` 下提供 C 或 C++ 源文件，分别使用 `CUSTOM_BACKEND_OPERATORS` 或 `CUSTOM_BACKEND_FUSIONS` 指定不带扩展名的文件名。CMake 配置导出宏 `CUSTOM_OPERATOR_BUILD` 并链接 `ggml-base`。详见[构建指南](build.md)。

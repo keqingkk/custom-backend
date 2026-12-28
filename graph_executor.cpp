@@ -1,9 +1,7 @@
 #include "graph_executor.h"
 #include "bridge/cpu_bridge.h"
-#include "cpu_kernel_api.h"
 #include "fusion.h"
 #include "loader.h"
-#include "task_ranges.h"
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 
@@ -19,16 +17,10 @@
 struct graph_executor {
     struct job {
         int index;
-        int workers;
-        custom_compute_fn compute;
-        task_info info;
-        ggml_tensor * dst;
         graph_executor * owner;
+        operator_match match;
         ggml_tensor proxy;
-        const custom_cpu_kernel * kernel;
-        bool wait_for_errors = false;
-        fusion_match fusion{};
-        void * fusion_data = nullptr;
+        void * work_data = nullptr;
         int callback_team = 0;
     };
 
@@ -45,10 +37,7 @@ struct graph_executor {
 
     std::vector<ggml_tensor *> nodes;
     ggml_tensor skipped{}; // read-only GGML_OP_NONE in the private node array
-    std::vector<ggml_tensor *> kernel_nodes;
     ggml_backend_buffer_t scratch = nullptr;
-    size_t work_size = 0;
-    void * work_data = nullptr;
     std::vector<job> jobs;
     ggml_abort_callback abort = nullptr;
     void * abort_data = nullptr;
@@ -70,112 +59,71 @@ bool should_abort(void * userdata) {
     return ctx.status.load() != GGML_STATUS_SUCCESS || (ctx.abort && ctx.abort(ctx.abort_data));
 }
 
-void run_shard(ggml_tensor *, int ith, int nth, void * userdata) {
+void run_operator(ggml_tensor *, int ith, int nth, void * userdata) {
     auto & job = *static_cast<graph_executor::job *>(userdata);
     auto & ctx = *job.owner;
-    if (job.fusion.plugin) {
-        const ggml_compute_params params{
-            ith, nth, job.fusion.plan.work_size, job.fusion_data, ctx.pool, false,
-        };
-        job.fusion.plugin->forward(&params, &job.fusion.context);
-        if (ith == 0) job.callback_team = nth;
-        return;
-    }
-    if (job.kernel) {
-        // Even a single-task kernel sees the actual graph team, as in ggml-cpu.
-        // Every worker must enter kernels that synchronize on the GGML pool.
-        const ggml_compute_params params{
-            ith, nth, ctx.work_size, ctx.work_data, ctx.pool, false,
-        };
-        job.kernel->forward(&params, job.dst);
-#ifdef CUSTOM_CPU_TESTING
-        if (ith == 0) job.callback_team = nth;
-#endif
-        return;
-    }
-    // GGML chooses one team for the graph. Respect each plugin's own limit.
-    const int active = std::min(job.workers, nth);
-    if (ith >= active) return;
-    const auto task = task_ranges::native(job.info, ith, active);
-    const auto result = job.compute(job.dst, &task);
-#ifdef CUSTOM_CPU_TESTING
-    if (ith == 0) job.callback_team = active;
-#endif
+    const auto & match = job.match;
+    const ggml_compute_params params{ith, nth, match.plan.work_size, job.work_data, ctx.pool, false};
+    const bool fallible = !(match.plugin->flags & CUSTOM_OP_INFALLIBLE);
+    ggml_status result = GGML_STATUS_SUCCESS;
+    auto call = match.context;
+    if (fallible) call.status = &result;
+    match.plugin->forward(&params, &call);
+    if (ith == 0) job.callback_team = nth;
     if (result != GGML_STATUS_SUCCESS) {
         auto expected = GGML_STATUS_SUCCESS;
         ctx.status.compare_exchange_strong(expected, result);
     }
 
     // GGML checks for abort on worker 0 BEFORE its inter-node barrier.
-    // Only fallible range plugins need an earlier rendezvous for late errors.
-    if (job.wait_for_errors && active > 1) {
+    // Wait for every worker, including workers with no local work. A planning
+    // hint cannot reduce the actual number of participants in a graph barrier.
+    if (fallible && nth > 1) {
         if (ith != 0) {
             ctx.finished.fetch_add(1);
         } else {
-            while (ctx.finished.load() != active - 1) std::this_thread::yield();
+            while (ctx.finished.load() != nth - 1) std::this_thread::yield();
             ctx.finished.store(0);
         }
     }
 }
 
 ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
-    const custom_cpu_kernel * planner = nullptr;
     size_t required = 0;
     for (int i = 0; i < graph.n_nodes; ++i) {
         auto * node = graph.nodes[i];
         if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_op_is_empty(node->op)) continue;
+
+        operator_match match;
         if (ctx.custom_fusions) {
-            auto match = match_fusion(graph, i, ctx.threads, ctx.trace_fusions);
-            if (match.plugin) {
-                i += match.context.node_count - 1;
-                auto * dst = match.context.dst;
-                ctx.jobs.push_back({i, ctx.threads, nullptr, {}, dst, &ctx, *dst, nullptr, false, match});
-                required = std::max(required, match.allocation_size());
-                continue;
-            }
+            match = match_fusion(graph, i, ctx.threads, ctx.trace_fusions);
         }
-        if (ctx.native_rms_norm_mul && node->op == GGML_OP_RMS_NORM &&
+        if (!match.plugin && ctx.native_rms_norm_mul && node->op == GGML_OP_RMS_NORM &&
             can_fuse_native(graph, i, ctx.cpu, ctx.pool != nullptr)) {
             if (ctx.trace_fusions) std::fprintf(stderr, "CustomCPU fusion [%d,%d) native RMS_NORM + MUL\n", i, i + 2);
             ++i;
             continue;
         }
-        const auto * op = find_operator(node);
-        if (!op) {
-            if (!ggml_backend_supports_op(ctx.cpu, node)) return GGML_STATUS_FAILED;
-            const auto * kernel = find_cpu_kernel(node);
-            if (kernel && ctx.pool) {
-                planner = kernel;
-                ctx.kernel_nodes.push_back(node);
-                ctx.jobs.push_back({i, 0, nullptr, {}, node, &ctx, *node, kernel});
+        if (!match.plugin && ctx.pool) {
+            if (const auto * api = find_operator(node)) {
+                match = {api, {graph.nodes + i, 1, node, nullptr}};
+                if (const char * reason = plan_operator(match, ctx.threads)) {
+                    std::fprintf(stderr, "CustomCPU: %s at %d: %s, trying GGML CPU\n", api->name, i, reason);
+                    match = {};
+                }
             }
+        }
+        if (!match.plugin) {
+            if (!ggml_backend_supports_op(ctx.cpu, node)) return GGML_STATUS_FAILED;
             continue;
         }
-        const auto info = op->get_task_info(node);
-        if (!task_ranges::valid(info)) {
-            std::fprintf(stderr, "CustomCPU: invalid task description for %s\n", ggml_op_name(node->op));
-            return GGML_STATUS_FAILED;
-        }
-        const int workers = task_ranges::worker_count(info, ctx.threads);
-        ctx.jobs.push_back({i, workers, op->compute, info, node, &ctx, *node, nullptr,
-                            workers > 1 && !range_op_is_infallible(node->op)});
+
+        i += match.context.node_count - 1;
+        ctx.jobs.push_back({i, &ctx, match, *match.context.dst});
+        required = std::max(required, match.allocation_size());
     }
     if (ctx.jobs.empty()) return GGML_STATUS_SUCCESS;
 
-    // CUSTOM nodes hide the original workspace requirements from GGML. Plan
-    // the original kernels together and reuse one buffer across node barriers.
-    int kernel_threads = 1;
-    ctx.work_size = 0;
-    if (planner) {
-        ggml_cgraph kernels = graph;
-        kernels.nodes = ctx.kernel_nodes.data();
-        kernels.n_nodes = static_cast<int>(ctx.kernel_nodes.size());
-        kernels.uid = 0;
-        const auto plan = planner->plan(&kernels, ctx.threads, ctx.pool);
-        kernel_threads = plan.n_threads;
-        required = std::max(required, plan.work_size);
-        ctx.work_size = plan.work_size;
-    }
     // The team joins at node boundaries. Share storage, but expose only the
     // size of the current plan, even after a larger graph or another fusion.
     if (required && (!ctx.scratch || ggml_backend_buffer_get_size(ctx.scratch) < required)) {
@@ -184,7 +132,6 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
         if (ctx.scratch) ggml_backend_buffer_free(ctx.scratch);
         ctx.scratch = buffer;
     }
-    ctx.work_data = ctx.work_size ? ggml_backend_buffer_get_base(ctx.scratch) : nullptr;
 
     // Only replace entries in a private node array. Downstream src pointers,
     // original op_params, storage, views and GGML's use counts remain intact.
@@ -194,22 +141,19 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     // No more vector growth once userdata addresses are published.
     for (auto & job : ctx.jobs) {
         graph.nodes[job.index] = &job.proxy;
-        if (job.fusion.plugin) {
-            const int first = job.index + 1 - job.fusion.context.node_count;
+        const auto & match = job.match;
+        if (match.fused()) {
+            const int first = job.index + 1 - match.context.node_count;
             std::fill(graph.nodes + first, graph.nodes + job.index, &ctx.skipped);
-            const auto & plan = job.fusion.plan;
-            if (plan.work_size) {
-                size_t space = ggml_backend_buffer_get_size(ctx.scratch);
-                void * base = ggml_backend_buffer_get_base(ctx.scratch);
-                job.fusion_data = std::align(plan.alignment, plan.work_size, base, space);
-                if (!job.fusion_data) return GGML_STATUS_ALLOC_FAILED;
-            }
-        } else if (!job.kernel && !job.info.total_work) {
-            job.proxy.op = GGML_OP_NONE;
-            continue;
+        }
+        if (match.plan.work_size) {
+            size_t space = ggml_backend_buffer_get_size(ctx.scratch);
+            void * base = ggml_backend_buffer_get_base(ctx.scratch);
+            job.work_data = std::align(match.plan.alignment, match.plan.work_size, base, space);
+            if (!job.work_data) return GGML_STATUS_ALLOC_FAILED;
         }
         job.proxy.op = GGML_OP_CUSTOM;
-        const ggml_custom_op_params params{run_shard, job.kernel ? kernel_threads : job.workers, &job};
+        const ggml_custom_op_params params{run_operator, match.plan.n_tasks, &job};
         ggml_set_op_params(&job.proxy, &params, sizeof(params));
     }
     return GGML_STATUS_SUCCESS;
@@ -268,8 +212,8 @@ graph_executor * executor_create(int n_threads) {
         attach(ctx->cpu, ctx->pool);
     }
 
-    if (!ctx->pool && ctx->custom_fusions) {
-        std::fprintf(stderr, "CustomCPU: no GGML pool handle, skipping custom fusions\n");
+    if (!ctx->pool) {
+        std::fprintf(stderr, "CustomCPU: no GGML pool handle, skipping operator plugins\n");
         ctx->custom_fusions = false;
     }
     std::fprintf(stderr, "CustomCPU: threadpool=ggml-cpu capacity=%d\n", n_threads);
@@ -302,9 +246,9 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
     }
     if (ctx->trace_fusions) {
         for (const auto & job : ctx->jobs) {
-            if (job.fusion.plugin && job.callback_team) {
+            if (job.match.fused() && job.callback_team) {
                 std::fprintf(stderr, "CustomCPU fusion %s at %d executed team=%d\n",
-                             job.fusion.plugin->name, job.index, job.callback_team);
+                             job.match.plugin->name, job.index, job.callback_team);
             }
         }
     }
@@ -312,7 +256,7 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
     // Read worker zero's observations only after the whole team has joined.
     // A loaded DLL or a prepared proxy alone does not prove execution.
     if (std::getenv("CUSTOM_CPU_TEST_TRACE") && status == GGML_STATUS_SUCCESS) {
-        int nodes = 0, kernels = 0, ranges = 0;
+        int nodes = 0, singles = 0, fusions = 0;
         for (int i = 0; i < graph->n_nodes; ++i) {
             const auto * t = graph->nodes[i];
             if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_op_is_empty(t->op)) ++nodes;
@@ -320,20 +264,16 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
         std::fprintf(stderr, "CustomCPU trace pool=%s nodes=%d", ctx->bridge ? "plugin" : "ggml", nodes);
         for (const auto & job : ctx->jobs) {
             if (!job.callback_team) continue;
-            if (job.fusion.plugin) {
-                std::fprintf(stderr, " %d:fusion:%s:%d", job.index, job.fusion.plugin->name, job.callback_team);
-                continue;
-            }
-            if (job.kernel) ++kernels;
-            else ++ranges;
-            std::fprintf(stderr, " %d:%s:%s:%d", job.index, job.kernel ? "kernel" : "range",
-                         ggml_op_name(job.dst->op), job.callback_team);
+            if (job.match.fused()) ++fusions;
+            else ++singles;
+            std::fprintf(stderr, " %d:%s:%s:%d", job.index, job.match.fused() ? "fusion" : "operator",
+                         job.match.fused() ? job.match.plugin->name : ggml_op_name(job.match.context.dst->op),
+                         job.callback_team);
         }
-        std::fprintf(stderr, " kernels=%d ranges=%d\n", kernels, ranges);
+        std::fprintf(stderr, " operators=%d fusions=%d\n", singles, fusions);
     }
 #endif
     ctx->nodes.clear();
-    ctx->kernel_nodes.clear();
     ctx->jobs.clear();
     const auto plugin_status = ctx->status.load();
     return plugin_status != GGML_STATUS_SUCCESS ? plugin_status : status;
