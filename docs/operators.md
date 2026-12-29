@@ -73,12 +73,6 @@ for (int64_t row = task.begin; row < task.end; row += task.step) {
 | `CUSTOM_OP_ALLOW_CUSTOM_FUSION` | 单算子 | 允许自定义融合替代该实现 |
 | `CUSTOM_OP_ALLOW_EXACT_ALIAS` | 融合 | 允许外部输入和最终输出完全重叠，具体输入仍须在 `supports` 中核对 |
 
-## 构建与迁移
-
-**本次统一协议不兼容旧算子插件。** 后端只查询新入口。旧库会记录缺少入口并跳过，不会按新布局解读。建议保留旧构建目录，另建目录编译和部署新版插件。
-
-- 原范围算子把任务划分移入 `forward`，有需要时使用上面的可选工具。原错误返回值改写到工作线程自己的 `status`。
-- 原 CPU 内核给出明确的 `supports`，将图级规划改为当前节点的工作区需求，原目标张量从 `ctx->dst` 获取。
-- 原融合插件使用相同描述符和回调，保留节点序列。融合授权和错误保证均写入描述符，不再单独导出能力函数。
+## 构建
 
 在 `operators/` 或 `fusions/` 下提供 C 或 C++ 源文件，分别使用 `CUSTOM_BACKEND_OPERATORS` 或 `CUSTOM_BACKEND_FUSIONS` 指定不带扩展名的文件名。CMake 配置导出宏 `CUSTOM_OPERATOR_BUILD` 并链接 `ggml-base`。详见[构建指南](build.md)。

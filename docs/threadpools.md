@@ -4,7 +4,7 @@
 
 ## 接口
 
-按 [threadpool_api.h](../threadpool_api.h) 导出 `custom_threadpool_init`，返回进程内常驻的只读 `custom_threadpool` 描述符。填写 `CUSTOM_THREADPOOL_ABI_VERSION` 和 `sizeof(struct custom_threadpool)`。插件本身不需要链接 GGML。旧的逐算子分发接口已移除，已有插件需要按下表迁移。
+按 [threadpool_api.h](../threadpool_api.h) 导出 `custom_threadpool_init`，返回进程内常驻的只读 `custom_threadpool` 描述符。填写 `CUSTOM_THREADPOOL_ABI_VERSION` 和 `sizeof(struct custom_threadpool)`。插件本身不需要链接 GGML。
 
 | 回调 | 约定 |
 | --- | --- |

@@ -36,7 +36,7 @@ cmake --build ../llama.cpp/build --target llama-cli ggml-cpu
 
 ## 构建后端
 
-单算子和融合算子都通过 [operator_api.h](../operator_api.h) 注册。请在独立目录重新构建，保留旧 DLL 供旧版后端使用。测试时仅加载按统一协议构建的插件。
+单算子和融合算子都通过 [operator_api.h](../operator_api.h) 注册。建议为不同的插件组合使用独立构建目录，避免测试时加载无关插件。
 
 按[快速开始](../README.md#快速开始)编译 `ggml-custom` 并设置 `GGML_BACKEND_PATH`。使用其他目录时，在配置 CustomCPU 时通过 `-DGGML_DIR=路径` 指定含 `include/` 和 `src/` 的 GGML 源码目录，通过 `-DLLAMA_BUILD_DIR=路径` 指定 llama.cpp 构建目录。
 
