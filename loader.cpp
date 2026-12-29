@@ -66,7 +66,7 @@ fs::path module_directory() {
 #endif
 }
 
-enum class module_kind { op, pool, fusion };
+enum class module_kind { op, pool, fusion, allocator };
 
 bool valid_operator(const custom_operator * api, bool fused) {
     if (!api || api->abi_version != CUSTOM_OPERATOR_ABI_VERSION ||
@@ -99,6 +99,7 @@ struct registry {
     std::array<std::vector<const custom_operator *>, GGML_OP_COUNT> fusions;
     size_t fusion_count = 0;
     const custom_threadpool * threadpool = nullptr;
+    allocator_config allocator;
     size_t count = 0;
 
     bool load_operator(const module_ptr & handle, const char * filename, bool fused) {
@@ -151,6 +152,31 @@ struct registry {
         return true;
     }
 
+    bool load_allocator(const module_ptr & handle, const char * filename) {
+        auto init = symbol<decltype(&custom_allocator_init)>(handle, CUSTOM_ALLOCATOR_SYMBOL);
+        try {
+            const auto * api = init ? init() : nullptr;
+            if (!api || api->abi_version != CUSTOM_ALLOCATOR_ABI_VERSION ||
+                api->struct_size < sizeof(custom_allocator) || !api->name || !api->name[0] ||
+                !api->alignment || (api->alignment & (api->alignment - 1)) || api->alignment > PTRDIFF_MAX ||
+                !api->allocate || !api->deallocate || (api->create == nullptr) != (api->destroy == nullptr)) {
+                std::fprintf(stderr, "CustomCPU: incompatible allocator %s\n", filename);
+                return false;
+            }
+            const size_t limit = api->get_max_size ? api->get_max_size() : SIZE_MAX;
+            if (!limit) {
+                std::fprintf(stderr, "CustomCPU: invalid allocator limit in %s\n", filename);
+                return false;
+            }
+            allocator = {api, limit};
+            std::fprintf(stderr, "CustomCPU: loaded allocator %s (%s)\n", api->name, filename);
+            return true;
+        } catch (...) {
+            std::fprintf(stderr, "CustomCPU: allocator registration threw in %s\n", filename);
+            return false;
+        }
+    }
+
     void scan(const fs::path & dir, module_kind kind) {
         try {
             if (!fs::is_directory(dir)) {
@@ -170,14 +196,22 @@ struct registry {
                     std::fprintf(stderr, "CustomCPU: skipping extra threadpool %s\n", filename.c_str());
                     continue;
                 }
+                if (kind == module_kind::allocator && allocator.api) {
+                    std::fprintf(stderr, "CustomCPU: skipping extra allocator %s\n", filename.c_str());
+                    continue;
+                }
                 auto handle = open_module(path);
                 if (!handle) {
                     std::fprintf(stderr, "CustomCPU: cannot load %s\n", filename.c_str());
                     continue;
                 }
-                const bool loaded = kind == module_kind::pool
-                    ? load_threadpool(handle, filename.c_str())
-                    : load_operator(handle, filename.c_str(), kind == module_kind::fusion);
+                bool loaded = false;
+                switch (kind) {
+                    case module_kind::pool:      loaded = load_threadpool(handle, filename.c_str()); break;
+                    case module_kind::allocator: loaded = load_allocator(handle, filename.c_str()); break;
+                    case module_kind::op:
+                    case module_kind::fusion:    loaded = load_operator(handle, filename.c_str(), kind == module_kind::fusion); break;
+                }
                 if (loaded) {
                     // Callback pointers remain valid for the process lifetime.
                     handle.release();
@@ -195,6 +229,7 @@ struct registry {
             scan(dir / "operators", module_kind::op);
             scan(dir / "threadpools", module_kind::pool);
             scan(dir / "fusions", module_kind::fusion);
+            scan(dir / "allocators", module_kind::allocator);
         }
         if (count) {
             std::fprintf(stderr, "CustomCPU: loaded %zu operator modules\n", count);
@@ -258,6 +293,10 @@ const char * plan_operator(operator_match & match, int capacity) {
 
 const custom_threadpool * find_threadpool() {
     return plugins().threadpool;
+}
+
+const allocator_config & find_allocator() {
+    return plugins().allocator;
 }
 
 // Resolve against the actual CPU module, even when the host uses a custom path.

@@ -1,4 +1,5 @@
 #include "graph_executor.h"
+#include "allocator.h"
 #include "bridge/cpu_bridge.h"
 #include "fusion.h"
 #include "loader.h"
@@ -37,6 +38,7 @@ struct graph_executor {
 
     std::vector<ggml_tensor *> nodes;
     ggml_tensor skipped{}; // read-only GGML_OP_NONE in the private node array
+    ggml_backend_buffer_type_t workspace_type = nullptr;
     ggml_backend_buffer_t scratch = nullptr;
     std::vector<job> jobs;
     ggml_abort_callback abort = nullptr;
@@ -127,7 +129,7 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     // The team joins at node boundaries. Share storage, but expose only the
     // size of the current plan, even after a larger graph or another fusion.
     if (required && (!ctx.scratch || ggml_backend_buffer_get_size(ctx.scratch) < required)) {
-        auto buffer = ggml_backend_alloc_buffer(ctx.cpu, required);
+        auto buffer = allocate_workspace(ctx.workspace_type, required);
         if (!buffer) return GGML_STATUS_ALLOC_FAILED;
         if (ctx.scratch) ggml_backend_buffer_free(ctx.scratch);
         ctx.scratch = buffer;
@@ -160,10 +162,11 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
 }
 } // namespace
 
-graph_executor * executor_create(int n_threads) {
+graph_executor * executor_create(int n_threads, ggml_backend_buffer_type_t workspace_type) {
     std::unique_ptr<graph_executor> ctx(new (std::nothrow) graph_executor);
     if (!ctx) return nullptr;
     ctx->threads = n_threads;
+    ctx->workspace_type = workspace_type;
     ctx->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!ctx->cpu) return nullptr;
     const char * disable = std::getenv("GGML_CPU_DISABLE_FUSION");

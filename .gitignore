@@ -13,3 +13,5 @@
 !/threadpools/standard.cpp
 /fusions/*
 !/fusions/norm_mul.cpp
+/allocators/*
+!/allocators/aligned.cpp

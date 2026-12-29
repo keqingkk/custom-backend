@@ -51,6 +51,17 @@ cmake --build build-examples
 
 自定义单算子使用 `-DCUSTOM_BACKEND_OPERATORS=my_op` 指定 `operators/my_op.cpp` 或同名 C 文件。多个名称以分号分隔。所有算子目标均使用 `CUSTOM_OPERATOR_BUILD` 导出符号，目标名应互不相同。
 
+## 构建内存分配器
+
+使用普通动态 CPU 宿主即可。以下命令在独立目录构建后端和[对齐分配示例](../allocators/aligned.cpp)。
+
+```sh
+cmake -S . -B build-allocator -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUSTOM_BACKEND_ALLOCATOR=aligned
+cmake --build build-allocator --target ggml-custom aligned
+```
+
+构建目标自动定义 `CUSTOM_ALLOCATOR_BUILD`，插件生成在 `build-allocator/bin/allocators/`。自定义实现使用 `allocators/名称.c` 或 `allocators/名称.cpp`，配置时将 `aligned` 换成对应名称。指向该目录上一级的 `ggml-custom` 入口后重启宿主。示例销毁实例时打印普通分配、工作区分配和释放次数。详见[分配器协议](allocators.md)。
+
 ## 构建本地融合插件
 
 下面以仓库中的 [norm_mul.cpp](../fusions/norm_mul.cpp) 为例。按[融合规则](fusions.md)接入自己的实现时，将 `norm_mul` 换成 `fusions/` 下不带扩展名的 C 或 C++ 文件名。可用分号分隔多个名称，各自生成一个动态库。

@@ -1,3 +1,4 @@
+#include "allocator.h"
 #include "loader.h"
 #include "graph_executor.h"
 
@@ -7,6 +8,7 @@
 
 namespace {
 constexpr char name[] = "CustomCPU";
+ggml_backend_dev_t storage_device(ggml_backend_reg_t reg);
 
 struct backend_context {
     int threads = GGML_DEFAULT_N_THREADS;
@@ -47,7 +49,11 @@ bool supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
 ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto & ctx = *static_cast<backend_context *>(backend->context);
     if (ggml_graph_n_nodes(graph) == 0) return GGML_STATUS_SUCCESS;
-    if (!ctx.executor) ctx.executor = executor_create(ctx.threads);
+    if (!ctx.executor) {
+        auto * storage = storage_device(backend->device->reg);
+        auto * workspace = storage ? ggml_backend_dev_buffer_type(storage) : ggml_backend_cpu_buffer_type();
+        ctx.executor = executor_create(ctx.threads, workspace);
+    }
     if (!ctx.executor) return GGML_STATUS_FAILED;
     return executor_compute(ctx.executor, graph, ctx.abort, ctx.abort_data);
 }
@@ -56,12 +62,18 @@ ggml_backend_t init_backend(ggml_backend_dev_t dev, const char *) {
     static ggml_guid guid = { 0x7e, 0xf1, 0x31, 0x4c, 0x8a, 0x2a, 0x4e, 0xb0,
                               0xad, 0x94, 0x96, 0x51, 0x14, 0xeb, 0x98, 0xce };
     ggml_backend_i iface{};
-    iface.get_name = [](ggml_backend_t) { return name; };
+    iface.get_name = [](ggml_backend_t b) { return ggml_backend_dev_name(b->device); };
     iface.free = [](ggml_backend_t b) {
         delete static_cast<backend_context *>(b->context);
         delete b;
     };
     iface.graph_compute = compute;
+    if (dev == storage_device(dev->reg)) {
+        // The host initializes all ACCEL devices, including storage-only devices.
+        iface.graph_compute = [](ggml_backend_t, ggml_cgraph * graph) {
+            return ggml_graph_n_nodes(graph) == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        };
+    }
     auto * ctx = new (std::nothrow) backend_context;
     if (!ctx) {
         return nullptr;
@@ -83,11 +95,13 @@ ggml_backend_device_i device_interface() {
     };
     iface.get_props = [](ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
         *props = {};
-        props->name = name;
+        props->name = dev->iface.get_name(dev);
         props->description = dev->iface.get_description(dev);
         props->type = dev->iface.get_type(dev);
     };
     iface.init_backend = init_backend;
+    // GGML promotes CPU-pinned nodes only if the default buffer type pointers
+    // are identical. A separate host-compatible type still breaks this pass.
     iface.get_buffer_type = [](ggml_backend_dev_t) { return ggml_backend_cpu_buffer_type(); };
     iface.supports_op = supports_op;
     iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
@@ -98,17 +112,40 @@ ggml_backend_device_i device_interface() {
     return iface;
 }
 
+// -ot enumerates device defaults. Publish the allocator separately so it can
+// still be selected for weights without claiming any computation or taking
+// precedence over CPU repacking in the model loader's operation probes.
+ggml_backend_dev_t storage_device(ggml_backend_reg_t reg) {
+    if (!find_allocator().api) return nullptr;
+    static ggml_backend_device storage{
+        [] {
+            auto iface = device_interface();
+            iface.get_name = [](ggml_backend_dev_t) { return "CustomCPUStorage"; };
+            iface.get_description = [](ggml_backend_dev_t) { return "CustomCPU host storage (no compute)"; };
+            iface.get_buffer_type = allocator_buffer_type;
+            iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor *) { return false; };
+            iface.supports_buft = [](ggml_backend_dev_t dev, ggml_backend_buffer_type_t type) {
+                return type == allocator_buffer_type(dev);
+            };
+            return iface;
+        }(), reg, nullptr
+    };
+    return &storage;
+}
+
 ggml_backend_reg_t registration() {
     static ggml_backend_reg reg = {
         GGML_BACKEND_API_VERSION,
         {
             [](ggml_backend_reg_t) { return name; },
             [](ggml_backend_reg_t) -> size_t {
-                return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) ? 1 : 0;
+                if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) return 0;
+                return find_allocator().api ? 2 : 1;
             },
             [](ggml_backend_reg_t r, size_t index) -> ggml_backend_dev_t {
                 static ggml_backend_device device{ device_interface(), r, nullptr };
-                return index == 0 ? &device : nullptr;
+                if (index == 0) return &device;
+                return index == 1 ? storage_device(r) : nullptr;
             },
             [](ggml_backend_reg_t, const char * proc) -> void * {
                 if (std::strcmp(proc, "ggml_backend_set_n_threads") == 0) {
