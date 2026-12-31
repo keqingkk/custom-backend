@@ -4,16 +4,19 @@ CustomCPU 是面向 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的 GGML 
 
 后端负责节点匹配、资源生命周期和错误处理。插件负责具体的计算、线程管理、内存分配或权重布局。各类插件可按需部署，无需修改 llama.cpp 源码。
 
-## 插件协议
+## 插件协议与代码示例
 
-[api/](api/) 存放公开头文件，[src/](src/) 存放后端实现。单算子与融合算子共用算子协议，按部署目录和节点序列长度区分。
+[api/](api/) 存放公开头文件，[src/](src/) 存放后端实现。下表中的五个插件目录只保留协议接入示例，框架回归代码统一放在 [tests/](tests/)。单算子与融合算子共用算子协议，按部署目录和节点序列长度区分。
 
-| 协议 | 导出入口 | 部署目录 | 接入范围 |
-| --- | --- | --- | --- |
-| [算子](api/operator_api.h) | `custom_operator_init` | `operators/`、`fusions/` | [单个节点](docs/operators.md)或[同一子图内连续的 2～32 个节点](docs/fusions.md) |
-| [线程池](api/threadpool_api.h) | `custom_threadpool_init` | `threadpools/` | [执行子图的工作线程组](docs/threadpools.md) |
-| [内存分配器](api/allocator_api.h) | `custom_allocator_init` | `allocators/` | [插件工作区与指定权重的内存分配和释放](docs/allocators.md) |
-| [权重布局](api/layout_api.h) | `custom_layout_init` | `layouts/` | [指定权重的物理存储、逻辑读写和算子访问](docs/layouts.md) |
+| 协议 | 导出入口 | 接入范围 | 部署目录 | 示例源码 |
+| --- | --- | --- | --- | --- |
+| [单算子](api/operator_api.h) | `custom_operator_init` | [单个 GGML 节点](docs/operators.md) | `operators/` | [argmax.cpp](operators/argmax.cpp)、[rms_norm.cpp](operators/rms_norm.cpp)、[interleave_mul.cpp](operators/interleave_mul.cpp) |
+| [融合算子](api/operator_api.h) | `custom_operator_init` | [同一子图内连续的 2～32 个节点](docs/fusions.md) | `fusions/` | [norm_mul.cpp](fusions/norm_mul.cpp) |
+| [线程池](api/threadpool_api.h) | `custom_threadpool_init` | [子图工作线程组](docs/threadpools.md) | `threadpools/` | [standard.cpp](threadpools/standard.cpp) |
+| [内存分配器](api/allocator_api.h) | `custom_allocator_init` | [插件工作区和指定权重的内存管理](docs/allocators.md) | `allocators/` | [aligned.cpp](allocators/aligned.cpp) |
+| [权重布局](api/layout_api.h) | `custom_layout_init` | [指定权重的存储与读写](docs/layouts.md) | `layouts/` | [interleave.cpp](layouts/interleave.cpp) |
+
+布局示例与配套的单算子、融合算子通过 [interleave.h](layouts/interleave.h) 共享格式约定。三者的构建和验证方法见[权重布局接入示例](docs/build.md#构建权重布局插件)。
 
 ## 快速开始
 
