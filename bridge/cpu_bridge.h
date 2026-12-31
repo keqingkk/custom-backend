@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../threadpool_api.h"
+#include "../api/threadpool_api.h"
 #include "ggml-cpu.h"
 
 // Private interface between CustomCPU and the matching GGML CPU module.

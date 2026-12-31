@@ -8,6 +8,7 @@
 /operators/*
 !/operators/argmax.cpp
 !/operators/rms_norm.cpp
+!/operators/interleave_mul.cpp
 /schedulers/*
 /threadpools/*
 !/threadpools/standard.cpp
@@ -15,3 +16,6 @@
 !/fusions/norm_mul.cpp
 /allocators/*
 !/allocators/aligned.cpp
+/layouts/*
+!/layouts/interleave.cpp
+!/layouts/interleave.h

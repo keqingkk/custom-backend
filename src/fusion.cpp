@@ -1,4 +1,5 @@
 #include "fusion.h"
+#include "layout.h"
 #include "ggml-impl.h"
 
 #include <cstdio>
@@ -53,13 +54,13 @@ const char * rejection(const ggml_cgraph & graph, int start, int capacity, opera
     const auto * api = match.plugin;
     if (!graph.use_counts || !graph.visited_hash_set.size) return "missing use counts";
     if (!ctx.dst->data || ggml_is_empty(ctx.dst)) return "empty output";
+    if (!bind_inputs(match)) return "unsupported storage or layout alias";
 
     for (int j = 0; j < ctx.node_count; ++j) {
         const auto * node = ctx.nodes[j];
         if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || node->view_src || ggml_is_empty(node)) {
             return "view, empty or inactive node";
         }
-        if (!host_storage(node)) return "non-host storage";
         if (j + 1 < ctx.node_count && !ggml_node_has_n_uses(&graph, start + j, 1)) {
             return "shared or requested intermediate";
         }
@@ -92,7 +93,7 @@ operator_match match_fusion(const ggml_cgraph & graph, int start, int capacity, 
         while (j < n && nodes[j]->op == api->pattern[j]) ++j;
         if (j != n) continue;
 
-        operator_match match{api, {nodes, n, nodes[n - 1], nullptr}};
+        operator_match match{api, {nodes, n, nodes[n - 1], nullptr, nullptr}, {}, {}};
         const char * reason = rejection(graph, start, capacity, match);
         if (trace) {
             std::fprintf(stderr, "CustomCPU fusion [%d,%d) %s: %s\n",
@@ -111,6 +112,8 @@ bool can_fuse_native(const ggml_cgraph & graph, int start, ggml_backend_t cpu, b
     }
     const auto * norm = graph.nodes[start];
     const auto * mul = graph.nodes[start + 1];
+    if (!find_layouts().empty() && (layout_inputs(norm) || layout_inputs(mul) ||
+                                    layout_tensor(norm) || layout_tensor(mul))) return false;
     const auto * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     return norm->src[0]->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
            mul->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&

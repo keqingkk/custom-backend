@@ -1,13 +1,13 @@
 #pragma once
 
-#include "ggml-backend-impl.h"
+#include "layout_api.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define CUSTOM_OPERATOR_ABI_VERSION 2u
+#define CUSTOM_OPERATOR_ABI_VERSION 3u
 #define CUSTOM_OPERATOR_MAX_NODES 32
 #define CUSTOM_OPERATOR_SYMBOL "custom_operator_init"
 
@@ -19,10 +19,12 @@ enum custom_operator_flag {
     CUSTOM_OP_ALLOW_CUSTOM_FUSION = 1u << 2,
     // Fused kernels must also validate the particular aliased source in supports.
     CUSTOM_OP_ALLOW_EXACT_ALIAS = 1u << 3,
+    // supports must validate every bound input, including format and version.
+    CUSTOM_OP_SUPPORT_LAYOUT = 1u << 4,
 };
 
 struct operator_context {
-    // Original graph nodes. Only dst->data may be written. For a single
+    // Logical graph nodes. Only dst->data may be written. For a single
     // operator nodes[0] == dst. A fusion must not read intermediate results.
     const struct ggml_tensor * const * nodes;
     int node_count;
@@ -31,7 +33,20 @@ struct operator_context {
     // Worker-local, initially SUCCESS. Only present in fallible forward calls.
     // Report an error here and still complete all required team barriers.
     enum ggml_status * status;
+
+    // NULL for standard inputs. Data and metadata may only be read in forward.
+    // Each binding identifies an input by pointer, including in fused chains.
+    // A restored input is a standard tensor in a private copy of the consumer.
+    const struct layout_binding * layouts;
 };
+
+static inline const struct layout_view * custom_operator_layout(
+        const struct operator_context * ctx, const struct ggml_tensor * input) {
+    for (const struct layout_binding * b = ctx->layouts; b; b = b->next) {
+        if (b->tensor == input) return b->view;
+    }
+    return NULL;
+}
 
 struct operator_plan {
     size_t work_size;  // shared bytes, sufficient for the entire team

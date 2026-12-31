@@ -2,6 +2,7 @@
 #include "allocator.h"
 #include "bridge/cpu_bridge.h"
 #include "fusion.h"
+#include "layout.h"
 #include "loader.h"
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
@@ -10,10 +11,58 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 #include <new>
 #include <thread>
+#include <utility>
 #include <vector>
+
+// Keep the original graph and direct bindings intact, even when two users of
+// one weight need different representations in the very same submission.
+struct standard_inputs {
+    std::deque<ggml_tensor> copies;
+    std::vector<ggml_tensor *> nodes;
+    size_t used = 0;
+
+    // Retain only descriptor storage across submissions, never a cache reference.
+    ggml_tensor & copy(const ggml_tensor & tensor) {
+        if (used == copies.size()) copies.emplace_back(tensor);
+        else copies[used] = tensor;
+        return copies[used++];
+    }
+
+    void reset() {
+        nodes.clear();
+        used = 0;
+    }
+
+    ggml_status restore(const ggml_cgraph & graph, int index) {
+        if (nodes.empty()) nodes.assign(graph.nodes, graph.nodes + graph.n_nodes);
+        auto & node = copy(*nodes[index]);
+        for (auto *& src : node.src) {
+            if (!layout_tensor(src)) continue;
+            ggml_tensor * base = nullptr;
+            const auto status = layout_standard(src, &node, base);
+            if (status != GGML_STATUS_SUCCESS) return status;
+            if (layout_trace()) std::fprintf(stderr, "CustomCPU layout fallback %s node=%d\n", base->name, index);
+            if (!src->view_src) {
+                src = base;
+                continue;
+            }
+            // view_offs and nb refer to the logical tensor, never to packed bytes.
+            auto & view = copy(*src);
+            view.view_src = base;
+            view.src[0] = base;
+            view.buffer = base->buffer;
+            view.extra = nullptr;
+            view.data = static_cast<char *>(base->data) + view.view_offs;
+            src = &view;
+        }
+        nodes[index] = &node;
+        return GGML_STATUS_SUCCESS;
+    }
+};
 
 struct graph_executor {
     struct job {
@@ -29,6 +78,8 @@ struct graph_executor {
     bool native_rms_norm_mul = false;
     bool custom_fusions = false;
     bool trace_fusions = false;
+    bool has_layouts = false;
+    std::unique_ptr<standard_inputs> restored;
     ggml_backend_t cpu = nullptr;
     const custom_threadpool * plugin = nullptr;
     void * workers = nullptr;
@@ -90,11 +141,20 @@ void run_operator(ggml_tensor *, int ith, int nth, void * userdata) {
     }
 }
 
+void try_single(graph_executor & ctx, operator_match & match, ggml_tensor ** node, int index) {
+    if (!ctx.pool || !match_operator(match, node)) return;
+    if (const char * reason = plan_operator(match, ctx.threads)) {
+        std::fprintf(stderr, "CustomCPU: %s at %d: %s\n", match.plugin->name, index, reason);
+        match = {};
+    }
+}
+
 ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
     size_t required = 0;
     for (int i = 0; i < graph.n_nodes; ++i) {
         auto * node = graph.nodes[i];
         if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_op_is_empty(node->op)) continue;
+        if (ctx.has_layouts && layout_tensor(node)) return GGML_STATUS_FAILED;
 
         operator_match match;
         if (ctx.custom_fusions) {
@@ -106,14 +166,13 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
             ++i;
             continue;
         }
-        if (!match.plugin && ctx.pool) {
-            if (const auto * api = find_operator(node)) {
-                match = {api, {graph.nodes + i, 1, node, nullptr}};
-                if (const char * reason = plan_operator(match, ctx.threads)) {
-                    std::fprintf(stderr, "CustomCPU: %s at %d: %s, trying GGML CPU\n", api->name, i, reason);
-                    match = {};
-                }
-            }
+        if (!match.plugin) try_single(ctx, match, graph.nodes + i, i);
+        if (!match.plugin && ctx.has_layouts && layout_inputs(node)) {
+            if (!ctx.restored) ctx.restored = std::make_unique<standard_inputs>();
+            const auto status = ctx.restored->restore(graph, i);
+            if (status != GGML_STATUS_SUCCESS) return status;
+            node = ctx.restored->nodes[i];
+            try_single(ctx, match, ctx.restored->nodes.data() + i, i);
         }
         if (!match.plugin) {
             if (!ggml_backend_supports_op(ctx.cpu, node)) return GGML_STATUS_FAILED;
@@ -121,10 +180,12 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
         }
 
         i += match.context.node_count - 1;
-        ctx.jobs.push_back({i, &ctx, match, *match.context.dst});
         required = std::max(required, match.allocation_size());
+        auto * dst = match.context.dst;
+        ctx.jobs.push_back({i, &ctx, std::move(match), *dst});
     }
-    if (ctx.jobs.empty()) return GGML_STATUS_SUCCESS;
+    const bool restored = ctx.restored && !ctx.restored->nodes.empty();
+    if (ctx.jobs.empty() && !restored) return GGML_STATUS_SUCCESS;
 
     // The team joins at node boundaries. Share storage, but expose only the
     // size of the current plan, even after a larger graph or another fusion.
@@ -137,7 +198,8 @@ ggml_status prepare(graph_executor & ctx, ggml_cgraph & graph) {
 
     // Only replace entries in a private node array. Downstream src pointers,
     // original op_params, storage, views and GGML's use counts remain intact.
-    ctx.nodes.assign(graph.nodes, graph.nodes + graph.n_nodes);
+    if (restored) ctx.nodes = ctx.restored->nodes;
+    else ctx.nodes.assign(graph.nodes, graph.nodes + graph.n_nodes);
     graph.nodes = ctx.nodes.data();
     graph.uid = 0;
     // No more vector growth once userdata addresses are published.
@@ -166,6 +228,7 @@ graph_executor * executor_create(int n_threads, ggml_backend_buffer_type_t works
     std::unique_ptr<graph_executor> ctx(new (std::nothrow) graph_executor);
     if (!ctx) return nullptr;
     ctx->threads = n_threads;
+    ctx->has_layouts = !find_layouts().empty();
     ctx->workspace_type = workspace_type;
     ctx->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!ctx->cpu) return nullptr;
@@ -247,6 +310,15 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
     } catch (const std::bad_alloc &) {
         status = GGML_STATUS_ALLOC_FAILED;
     }
+    if (ctx->has_layouts && layout_trace()) {
+        for (const auto & job : ctx->jobs) {
+            if (!job.callback_team) continue;
+            for (auto * b = job.match.context.layouts; b; b = b->next) {
+                std::fprintf(stderr, "CustomCPU layout direct %s format=%s operator=%s team=%d\n",
+                             b->tensor->name, b->view->layout_id, job.match.plugin->name, job.callback_team);
+            }
+        }
+    }
     if (ctx->trace_fusions) {
         for (const auto & job : ctx->jobs) {
             if (job.match.fused() && job.callback_team) {
@@ -278,6 +350,7 @@ ggml_status executor_compute(graph_executor * ctx, ggml_cgraph * graph,
 #endif
     ctx->nodes.clear();
     ctx->jobs.clear();
+    if (ctx->restored) ctx->restored->reset();
     const auto plugin_status = ctx->status.load();
     return plugin_status != GGML_STATUS_SUCCESS ? plugin_status : status;
 }

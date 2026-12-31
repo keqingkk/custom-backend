@@ -4,7 +4,7 @@
 
 ## 接口
 
-按 [threadpool_api.h](../threadpool_api.h) 导出 `custom_threadpool_init`，返回进程内常驻的只读 `custom_threadpool` 描述符。填写 `CUSTOM_THREADPOOL_ABI_VERSION` 和 `sizeof(struct custom_threadpool)`。插件本身不需要链接 GGML。
+按 [threadpool_api.h](../api/threadpool_api.h) 导出 `custom_threadpool_init`，返回进程内常驻的只读 `custom_threadpool` 描述符。填写 `CUSTOM_THREADPOOL_ABI_VERSION` 和 `sizeof(struct custom_threadpool)`。插件本身不需要链接 GGML。
 
 | 回调 | 约定 |
 | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 执行路径
 
-1. [执行器](../graph_executor.cpp)优先选择[自定义融合](fusions.md)，再保留符合条件的原生融合。命中插件的计算通过私有数组中的 `GGML_OP_CUSTOM` 代理执行。单算子和融合算子均按[统一算子协议](operators.md)独立规划工作区。
+1. [执行器](../src/graph_executor.cpp)优先选择[自定义融合](fusions.md)，再保留符合条件的原生融合。命中插件的计算通过私有数组中的 `GGML_OP_CUSTOM` 代理执行。单算子和融合算子均按[统一算子协议](operators.md)独立规划工作区。
 2. [CPU 适配层](../bridge/cpu_bridge.c)用 `ggml_graph_plan` 规划混合子图，准备每个实例独享的工作区、计数器和同步状态，不创建 GGML 后台线程。
 3. 插件调用的每个 `worker` 进入 `ggml_graph_compute_thread`。原生算子继续自行分块和领取任务。插件的 `forward` 由实际线程组全员进入，插件自行分配计算任务。节点之间仍由 GGML 同步。
 4. 计算失败或宿主请求中止时，所有线程按 GGML 的同步规则退出。执行器保留算子插件的错误码，不重算已提交的子图。

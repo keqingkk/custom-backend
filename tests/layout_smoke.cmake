@@ -1,0 +1,21 @@
+# Keep this deployment independent of any other examples in bin/.
+set(dir "${CMAKE_CURRENT_BINARY_DIR}/layout-check")
+file(COPY "${BACKEND}" DESTINATION "${dir}")
+file(COPY "${LAYOUT}" DESTINATION "${dir}/layouts")
+file(COPY "${OPERATOR}" DESTINATION "${dir}/operators")
+file(COPY "${FUSION}" DESTINATION "${dir}/fusions")
+if(WIN32)
+    set(ENV{PATH} "${LLAMA_BIN};$ENV{PATH}")
+endif()
+get_filename_component(module "${BACKEND}" NAME)
+set(ENV{GGML_BACKEND_PATH} "./${module}")
+set(ENV{CUSTOM_CPU_LAYOUT_STRICT} "1")
+set(ENV{CUSTOM_CPU_LAYOUT_TRACE} "1")
+set(ENV{CUSTOM_CPU_DISABLE_FUSION} "0")
+file(RELATIVE_PATH bin "${dir}" "${LLAMA_BIN}")
+execute_process(COMMAND "${TEST}" "${bin}" WORKING_DIRECTORY "${dir}"
+    RESULT_VARIABLE status ERROR_VARIABLE log)
+if(NOT status STREQUAL "0" OR NOT log MATCHES "layout direct [^\n]*operator=interleave_mul "
+        OR NOT log MATCHES "layout direct [^\n]*operator=norm_mul ")
+    message(FATAL_ERROR "Layout round trip or direct operator execution failed (${status})\n${log}")
+endif()

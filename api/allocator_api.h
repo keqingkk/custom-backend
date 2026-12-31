@@ -17,7 +17,7 @@ enum custom_memory_usage {
 };
 
 struct custom_memory_block {
-    void * data;   // Contiguous, writable host memory in standard GGML layout.
+    void * data;   // Contiguous writable host bytes. The backend controls their layout.
     size_t size;   // Usable bytes starting at data, at least the requested size.
     void * handle; // Private release information, never interpreted by the backend.
 };

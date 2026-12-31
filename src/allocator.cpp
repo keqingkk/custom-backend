@@ -79,10 +79,11 @@ ggml_backend_buffer_i buffer_interface() {
     return iface;
 }
 
-ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t type, size_t size, custom_memory_usage usage) {
+ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t type, size_t size, custom_memory_usage usage,
+                               size_t requested_alignment = 1) {
     const auto & config = find_allocator();
     const auto * api = config.api;
-    const size_t alignment = ggml_backend_buft_get_alignment(type);
+    const size_t alignment = std::max(requested_alignment, ggml_backend_buft_get_alignment(type));
     if (size > config.max_size || size > PTRDIFF_MAX) {
         std::fprintf(stderr, "CustomCPU: allocator %s request too large (%zu bytes)\n", api->name, size);
         return nullptr;
@@ -137,4 +138,24 @@ ggml_backend_buffer_type_t allocator_buffer_type(ggml_backend_dev_t device) {
 ggml_backend_buffer_t allocate_workspace(ggml_backend_buffer_type_t type, size_t size) {
     if (!size || type == ggml_backend_cpu_buffer_type()) return ggml_backend_buft_alloc_buffer(type, size);
     return allocate(type, size, CUSTOM_MEMORY_WORKSPACE);
+}
+
+ggml_backend_buffer_t allocate_layout_storage(size_t size, size_t alignment, void ** data) {
+    auto * cpu = ggml_backend_cpu_buffer_type();
+    if (const auto * api = find_allocator().api) {
+        auto * buffer = allocate(cpu, size, CUSTOM_MEMORY_GENERAL, std::max(alignment, api->alignment));
+        if (buffer) *data = ggml_backend_buffer_get_base(buffer);
+        return buffer;
+    }
+    const size_t pad = alignment > ggml_backend_buft_get_alignment(cpu) ? alignment - 1 : 0;
+    if (size > PTRDIFF_MAX - pad) return nullptr;
+    size_t space = size + pad;
+    auto * buffer = ggml_backend_buft_alloc_buffer(cpu, space);
+    if (!buffer) return nullptr;
+    *data = ggml_backend_buffer_get_base(buffer);
+    if (!std::align(alignment, size, *data, space)) {
+        ggml_backend_buffer_free(buffer);
+        return nullptr;
+    }
+    return buffer;
 }

@@ -13,9 +13,10 @@ find_library(GGML_LIBRARY NAMES ggml
     PATHS "${LLAMA_BUILD_DIR}/ggml/src" "${LLAMA_BUILD_DIR}/bin"
     NO_DEFAULT_PATH REQUIRED)
 
+set(plugin_includes "${CMAKE_CURRENT_SOURCE_DIR}/api" "${CMAKE_CURRENT_SOURCE_DIR}")
 add_library(plugin_deps INTERFACE)
 target_include_directories(plugin_deps INTERFACE
-    "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_DIR}/include" "${GGML_DIR}/src")
+    ${plugin_includes} "${GGML_DIR}/include" "${GGML_DIR}/src")
 target_compile_definitions(plugin_deps INTERFACE GGML_SHARED)
 if(MINGW)
     # Avoid passing a non-ASCII Windows home directory through cmd.exe to ld.
@@ -34,7 +35,8 @@ endif()
 # Keep plugin paths independent of the generator's configuration subdirectory.
 set(output_dir "$<1:${CMAKE_BINARY_DIR}/bin>")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/operators" "${CMAKE_BINARY_DIR}/bin/threadpools"
-                    "${CMAKE_BINARY_DIR}/bin/fusions" "${CMAKE_BINARY_DIR}/bin/allocators")
+                    "${CMAKE_BINARY_DIR}/bin/fusions" "${CMAKE_BINARY_DIR}/bin/allocators"
+                    "${CMAKE_BINARY_DIR}/bin/layouts")
 add_library(backend_deps INTERFACE)
 target_link_libraries(backend_deps INTERFACE plugin_deps)
 if(MINGW)
@@ -44,7 +46,13 @@ else()
     target_link_libraries(backend_deps INTERFACE "${GGML_LIBRARY}")
 endif()
 find_package(Threads REQUIRED)
-add_library(ggml-custom MODULE backend.cpp loader.cpp graph_executor.cpp fusion.cpp allocator.cpp)
+add_library(ggml-custom MODULE
+    src/backend.cpp
+    src/loader.cpp
+    src/graph_executor.cpp
+    src/fusion.cpp
+    src/allocator.cpp
+    src/layout.cpp)
 target_link_libraries(ggml-custom PRIVATE backend_deps Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_definitions(ggml-custom PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD
     GGML_BACKEND_SHARED CUSTOM_OP_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
@@ -71,7 +79,7 @@ function(add_custom_threadpool name)
     else()
         add_library(${name} MODULE threadpools/${name}.cpp)
     endif()
-    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(${name} PRIVATE ${plugin_includes})
     target_link_libraries(${name} PRIVATE Threads::Threads)
     target_compile_definitions(${name} PRIVATE CUSTOM_THREADPOOL_BUILD)
     set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/threadpools>")
@@ -88,7 +96,7 @@ function(add_custom_allocator name)
     else()
         add_library(${name} MODULE allocators/${name}.cpp)
     endif()
-    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(${name} PRIVATE ${plugin_includes})
     target_compile_definitions(${name} PRIVATE CUSTOM_ALLOCATOR_BUILD)
     set_target_properties(${name} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${output_dir}/allocators")
 endfunction()
@@ -102,6 +110,18 @@ option(CUSTOM_BACKEND_BUILD_EXAMPLES "Build the ArgMax and RMSNorm operator exam
 option(BUILD_TESTING "Build framework tests and their example plugins" OFF)
 set(CUSTOM_BACKEND_OPERATORS "" CACHE STRING "Single-node sources in operators/ (names without extensions)")
 set(CUSTOM_BACKEND_FUSIONS "" CACHE STRING "Multi-node sources in fusions/ (names without extensions)")
+set(CUSTOM_BACKEND_LAYOUTS "" CACHE STRING "Weight layouts in layouts/ (names without extensions)")
+foreach(name IN LISTS CUSTOM_BACKEND_LAYOUTS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/layouts/${name}.c")
+        add_library(layout-${name} MODULE layouts/${name}.c)
+    else()
+        add_library(layout-${name} MODULE layouts/${name}.cpp)
+    endif()
+    target_link_libraries(layout-${name} PRIVATE plugin_deps)
+    target_compile_definitions(layout-${name} PRIVATE CUSTOM_LAYOUT_BUILD)
+    set_target_properties(layout-${name} PROPERTIES PREFIX "" OUTPUT_NAME "${name}"
+        LIBRARY_OUTPUT_DIRECTORY "${output_dir}/layouts")
+endforeach()
 set(single_names ${CUSTOM_BACKEND_OPERATORS})
 if(CUSTOM_BACKEND_BUILD_EXAMPLES OR BUILD_TESTING)
     list(APPEND single_names argmax rms_norm)
@@ -123,6 +143,16 @@ if(BUILD_TESTING)
     add_executable(test-task-ranges tests/task_ranges.cpp)
     target_link_libraries(test-task-ranges PRIVATE plugin_deps)
     add_test(NAME task_ranges COMMAND test-task-ranges)
+    if(TARGET layout-interleave AND TARGET interleave_mul AND TARGET norm_mul)
+        add_executable(test-layout-smoke tests/layout_smoke.cpp)
+        target_link_libraries(test-layout-smoke PRIVATE backend_deps)
+        add_test(NAME layout_smoke COMMAND "${CMAKE_COMMAND}"
+            "-DTEST=$<TARGET_FILE:test-layout-smoke>" "-DLLAMA_BIN=${LLAMA_BUILD_DIR}/bin"
+            "-DBACKEND=$<TARGET_FILE:ggml-custom>" "-DLAYOUT=$<TARGET_FILE:layout-interleave>"
+            "-DOPERATOR=$<TARGET_FILE:interleave_mul>" "-DFUSION=$<TARGET_FILE:norm_mul>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/layout_smoke.cmake")
+        set_tests_properties(layout_smoke PROPERTIES TIMEOUT 60)
+    endif()
     add_executable(test-native-graph tests/native_graph.cpp)
     target_link_libraries(test-native-graph PRIVATE backend_deps)
     add_library(failing-sqr MODULE tests/failing_sqr.cpp)

@@ -1,10 +1,12 @@
 #include "loader.h"
+#include "layout.h"
 #include "bridge/cpu_bridge.h"
 #include "fusion.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <vector>
@@ -66,7 +68,7 @@ fs::path module_directory() {
 #endif
 }
 
-enum class module_kind { op, pool, fusion, allocator };
+enum class module_kind { op, pool, fusion, allocator, layout };
 
 bool valid_operator(const custom_operator * api, bool fused) {
     if (!api || api->abi_version != CUSTOM_OPERATOR_ABI_VERSION ||
@@ -78,7 +80,8 @@ bool valid_operator(const custom_operator * api, bool fused) {
     }
     if (fused) {
         if (api->pattern_size < 2 || api->pattern_size > CUSTOM_OPERATOR_MAX_NODES ||
-            api->allow_fusion || (api->flags & ~(CUSTOM_OP_INFALLIBLE | CUSTOM_OP_ALLOW_EXACT_ALIAS))) {
+            api->allow_fusion || (api->flags & ~(CUSTOM_OP_INFALLIBLE | CUSTOM_OP_ALLOW_EXACT_ALIAS |
+                                                CUSTOM_OP_SUPPORT_LAYOUT))) {
             return false;
         }
         for (int i = 0; i < api->pattern_size; ++i) {
@@ -87,7 +90,8 @@ bool valid_operator(const custom_operator * api, bool fused) {
         return true;
     }
     if (api->pattern_size != 1 ||
-        (api->flags & ~(CUSTOM_OP_INFALLIBLE | CUSTOM_OP_NATIVE_RMS_NORM_MUL | CUSTOM_OP_ALLOW_CUSTOM_FUSION))) {
+        (api->flags & ~(CUSTOM_OP_INFALLIBLE | CUSTOM_OP_NATIVE_RMS_NORM_MUL |
+                        CUSTOM_OP_ALLOW_CUSTOM_FUSION | CUSTOM_OP_SUPPORT_LAYOUT))) {
         return false;
     }
     const auto op = api->pattern[0];
@@ -100,7 +104,39 @@ struct registry {
     size_t fusion_count = 0;
     const custom_threadpool * threadpool = nullptr;
     allocator_config allocator;
+    std::vector<const custom_layout *> layouts;
     size_t count = 0;
+
+    bool load_layout(const module_ptr & handle, const char * filename) {
+        auto init = symbol<decltype(&custom_layout_init)>(handle, CUSTOM_LAYOUT_SYMBOL);
+        try {
+            const auto * api = init ? init() : nullptr;
+            if (!api || api->abi_version != CUSTOM_LAYOUT_ABI_VERSION ||
+                api->struct_size < sizeof(custom_layout) || api->ggml_api_version != GGML_BACKEND_API_VERSION ||
+                api->tensor_size != sizeof(ggml_tensor) || !api->name || !*api->name ||
+                api->name[std::strspn(api->name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")] ||
+                !api->layout_id || !*api->layout_id || !api->layout_version || api->flags ||
+                !api->alignment || (api->alignment & (api->alignment - 1)) || api->alignment > PTRDIFF_MAX ||
+                !api->supports || !api->plan || !api->write || !api->read ||
+                (api->init == nullptr) != (api->destroy == nullptr)) {
+                std::fprintf(stderr, "CustomCPU: incompatible layout %s\n", filename);
+                return false;
+            }
+            for (const auto * loaded : layouts) {
+                if (std::strcmp(loaded->name, api->name) == 0) {
+                    std::fprintf(stderr, "CustomCPU: skipping duplicate layout %s\n", filename);
+                    return false;
+                }
+            }
+            layouts.push_back(api);
+            std::fprintf(stderr, "CustomCPU: loaded layout %s (%s) format=%s version=%u\n",
+                         api->name, filename, api->layout_id, api->layout_version);
+            return true;
+        } catch (...) {
+            std::fprintf(stderr, "CustomCPU: layout registration threw in %s\n", filename);
+            return false;
+        }
+    }
 
     bool load_operator(const module_ptr & handle, const char * filename, bool fused) {
         auto init = symbol<decltype(&custom_operator_init)>(handle, CUSTOM_OPERATOR_SYMBOL);
@@ -209,6 +245,7 @@ struct registry {
                 switch (kind) {
                     case module_kind::pool:      loaded = load_threadpool(handle, filename.c_str()); break;
                     case module_kind::allocator: loaded = load_allocator(handle, filename.c_str()); break;
+                    case module_kind::layout:    loaded = load_layout(handle, filename.c_str()); break;
                     case module_kind::op:
                     case module_kind::fusion:    loaded = load_operator(handle, filename.c_str(), kind == module_kind::fusion); break;
                 }
@@ -230,6 +267,7 @@ struct registry {
             scan(dir / "threadpools", module_kind::pool);
             scan(dir / "fusions", module_kind::fusion);
             scan(dir / "allocators", module_kind::allocator);
+            scan(dir / "layouts", module_kind::layout);
         }
         if (count) {
             std::fprintf(stderr, "CustomCPU: loaded %zu operator modules\n", count);
@@ -246,16 +284,37 @@ const registry & plugins() {
 
 } // namespace
 
-bool host_storage(const ggml_tensor * node) {
-    // CPU-specific packed buffers must be interpreted by their native kernels.
-    // The plugin ABI expects ordinary host tensor storage.
-    auto host = [](const ggml_tensor * t) {
-        const auto * base = t->view_src ? t->view_src : t;
-        return !base->buffer || ggml_backend_buffer_is_host(base->buffer);
-    };
-    if (!host(node)) return false;
-    for (auto * src : node->src) {
-        if (src && !host(src)) return false;
+const std::vector<const custom_layout *> & find_layouts() {
+    return plugins().layouts;
+}
+
+bool bind_inputs(operator_match & match) {
+    auto & ctx = match.context;
+    size_t extra = 0;
+    for (int j = 0; j < ctx.node_count; ++j) {
+        const auto * node = ctx.nodes[j];
+        const auto * out = node->view_src ? node->view_src : node;
+        if (out->buffer && !ggml_backend_buffer_is_host(out->buffer)) return false;
+        for (const auto * src : node->src) {
+            if (!src) continue;
+            const auto * base = src->view_src ? src->view_src : src;
+            if (!base->buffer || ggml_backend_buffer_is_host(base->buffer)) continue;
+            // Never interpret another backend's packed data or physical view offsets.
+            if (!(match.plugin->flags & CUSTOM_OP_SUPPORT_LAYOUT) || src->view_src) return false;
+            if (custom_operator_layout(&ctx, src)) continue;
+            const auto * binding = layout_input(src, ctx.dst);
+            if (!binding) return false;
+            if (!ctx.layouts) {
+                ctx.layouts = binding;
+            } else {
+                if (!match.bindings) {
+                    match.bindings.reset(new layout_binding[ctx.node_count * GGML_MAX_SRC]);
+                }
+                auto & added = match.bindings[extra++];
+                added = {src, binding->view, ctx.layouts};
+                ctx.layouts = &added;
+            }
+        }
     }
     return true;
 }
@@ -268,13 +327,20 @@ bool has_fusions() {
     return plugins().fusion_count != 0;
 }
 
+bool match_operator(operator_match & match, ggml_tensor * const * node) {
+    const auto * api = plugins().ops[(*node)->op];
+    if (!api) return false;
+    match.plugin = api;
+    match.context = {node, 1, *node, nullptr, nullptr};
+    if (bind_inputs(match) && api->supports(&match.context)) return true;
+    match = {};
+    return false;
+}
+
 const custom_operator * find_operator(const ggml_tensor * node) {
-    const auto * api = plugins().ops[node->op];
-    if (!api || !host_storage(node)) return nullptr;
-    // GGML asks about const nodes before allocation. The ABI permits writes
-    // only in forward(), never during capability queries.
-    const operator_context ctx{&node, 1, const_cast<ggml_tensor *>(node), nullptr};
-    return api->supports(&ctx) ? api : nullptr;
+    auto * input = const_cast<ggml_tensor *>(node);
+    operator_match match;
+    return match_operator(match, &input) ? match.plugin : nullptr;
 }
 
 const char * plan_operator(operator_match & match, int capacity) {

@@ -1,5 +1,6 @@
 #include "allocator.h"
 #include "loader.h"
+#include "layout.h"
 #include "graph_executor.h"
 
 #include <algorithm>
@@ -41,7 +42,11 @@ bool is_metadata(ggml_op op) {
 }
 
 bool supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
-    if (is_metadata(op->op) || find_operator(op)) return true;
+    try {
+        if (is_metadata(op->op) || find_operator(op)) return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
     auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     return cpu && ggml_backend_dev_supports_op(cpu, op);
 }
@@ -68,7 +73,7 @@ ggml_backend_t init_backend(ggml_backend_dev_t dev, const char *) {
         delete b;
     };
     iface.graph_compute = compute;
-    if (dev == storage_device(dev->reg)) {
+    if (dev == storage_device(dev->reg) || is_layout_type(ggml_backend_dev_buffer_type(dev))) {
         // The host initializes all ACCEL devices, including storage-only devices.
         iface.graph_compute = [](ggml_backend_t, ggml_cgraph * graph) {
             return ggml_graph_n_nodes(graph) == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -105,7 +110,7 @@ ggml_backend_device_i device_interface() {
     iface.get_buffer_type = [](ggml_backend_dev_t) { return ggml_backend_cpu_buffer_type(); };
     iface.supports_op = supports_op;
     iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
-        if (ggml_backend_buft_is_host(buft)) return true;
+        if (ggml_backend_buft_is_host(buft) || is_layout_type(buft)) return true;
         auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         return cpu && ggml_backend_dev_supports_buft(cpu, buft);
     };
@@ -140,12 +145,17 @@ ggml_backend_reg_t registration() {
             [](ggml_backend_reg_t) { return name; },
             [](ggml_backend_reg_t) -> size_t {
                 if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) return 0;
-                return find_allocator().api ? 2 : 1;
+                return 1 + size_t(find_allocator().api != nullptr) + find_layouts().size();
             },
             [](ggml_backend_reg_t r, size_t index) -> ggml_backend_dev_t {
                 static ggml_backend_device device{ device_interface(), r, nullptr };
                 if (index == 0) return &device;
-                return index == 1 ? storage_device(r) : nullptr;
+                --index;
+                if (auto * storage = storage_device(r)) {
+                    if (index == 0) return storage;
+                    --index;
+                }
+                return layout_device(r, device_interface(), index);
             },
             [](ggml_backend_reg_t, const char * proc) -> void * {
                 if (std::strcmp(proc, "ggml_backend_set_n_threads") == 0) {

@@ -36,7 +36,7 @@ cmake --build ../llama.cpp/build --target llama-cli ggml-cpu
 
 ## 构建后端
 
-单算子和融合算子都通过 [operator_api.h](../operator_api.h) 注册。建议为不同的插件组合使用独立构建目录，避免测试时加载无关插件。
+四套对外协议头文件都在 [api/](../api/) 中。本项目的 CMake 目标已包含该目录，单算子和融合算子可以直接包含 [operator_api.h](../api/operator_api.h)。项目外单独编译插件时，请把 `custom-backend/api` 加入头文件搜索路径。建议为不同的插件组合使用独立构建目录，避免加载无关插件。
 
 按[快速开始](../README.md#快速开始)编译 `ggml-custom` 并设置 `GGML_BACKEND_PATH`。使用其他目录时，在配置 CustomCPU 时通过 `-DGGML_DIR=路径` 指定含 `include/` 和 `src/` 的 GGML 源码目录，通过 `-DLLAMA_BUILD_DIR=路径` 指定 llama.cpp 构建目录。
 
@@ -50,6 +50,20 @@ cmake --build build-examples
 把 `GGML_BACKEND_PATH` 改为 `build-examples/bin/` 下的后端入口文件即可加载同目录下 `operators/` 中的示例。切回原入口文件即可恢复原部署。
 
 自定义单算子使用 `-DCUSTOM_BACKEND_OPERATORS=my_op` 指定 `operators/my_op.cpp` 或同名 C 文件。多个名称以分号分隔。所有算子目标均使用 `CUSTOM_OPERATOR_BUILD` 导出符号，目标名应互不相同。
+
+## 构建权重布局插件
+
+通过 `CUSTOM_BACKEND_LAYOUTS` 指定 `layouts/` 下不带扩展名的 C 或 C++ 文件名，多个名称用分号分隔。构建目标名为 `layout-<名称>`，动态库生成在后端旁的 `layouts/` 子目录。部署与权重选择见[权重布局协议](layouts.md)。
+
+以下命令同时构建布局、单算子和融合算子的接入示例，并启用无需模型的布局回归检查。
+
+```sh
+cmake -S . -B build/layout-check -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCUSTOM_BACKEND_LAYOUTS=interleave -DCUSTOM_BACKEND_OPERATORS=interleave_mul -DCUSTOM_BACKEND_FUSIONS=norm_mul
+cmake --build build/layout-check
+ctest --test-dir build/layout-check -R "^layout_smoke$" --output-on-failure
+```
+
+`layout_smoke` 在隔离目录中加载三个示例，验证非对齐分段写入与读回、单算子和融合算子的数值结果，并从执行日志确认两种回调都直接访问了布局。
 
 ## 构建内存分配器
 
